@@ -1,0 +1,27 @@
+[package]
+name = "chuks_arrow_shim"
+version = "1.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+arrow = { version = "53", features = ["ffi", "ipc", "ipc_compression"] }
+arrow-schema = "53"
+arrow-array = "53"
+arrow-buffer = "53"
+arrow-data = "53"
+arrow-ipc = { version = "53", features = ["lz4", "zstd"] }
+arrow-flight = { version = "53", features = ["flight-sql-experimental"] }
+parquet = { version = "53", default-features = false, features = ["arrow", "snap", "brotli", "flate2", "lz4", "zstd"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = { version = "0.12", features = ["transport"] }
+futures = "0.3"
+hashbrown = "0.14"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

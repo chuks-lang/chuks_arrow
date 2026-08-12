@@ -1,0 +1,2561 @@
+// chuks_arrow — Apache Arrow columnar arrays for Chuks (Phase A1).
+//
+// Builds a thin Rust cdylib shim wrapping arrow-rs 53 on first use via
+// `r.cargoBuild(...)` and exposes a typed columnar API plus zero-copy
+// Arrow C Data Interface (CDI) export/import.
+//
+// Phase A1 surface:
+//   • DataType  — type codes (CDI format strings) as constants
+//   • Field     — named typed column metadata (with optional kv metadata)
+//   • Schema    — ordered list of Fields with optional kv metadata
+//   • Builder   — typed column builder (Int8…UInt64, Float32/64, Bool,
+    //                 Utf8, LargeUtf8, Binary, LargeBinary; nulls supported)
+//   • Array     — immutable column with typed getters
+//   • RecordBatch — columnar batch (schema + arrays of equal length)
+//   • Table       — schema + ordered list of RecordBatches
+//   • Arrow.exportArray / Arrow.importArray — CDI zero-copy bridge
+//
+// Lifecycle:
+//   Every shim-owned handle (Field, Schema, Builder, Array, RecordBatch,
+    //   Table) exposes `.close()` to drop the Rust-side memory. Builders are
+//   consumed by `.finish()` — do NOT call close() on a finished builder.
+//
+// Usage:
+//   import { Arrow, DataType } from "pkg/@chuks/arrow"
+//
+//   const ar = new Arrow()
+//
+//   const f1 = ar.field("id",   DataType.INT64,  false, "")
+//   const f2 = ar.field("name", DataType.UTF8,   true,  "")
+//   const sch = ar.schema([f1, f2], "")
+//
+//   const idB = ar.builder(DataType.INT64, 3)
+//   idB.appendInt(1); idB.appendInt(2); idB.appendInt(3)
+//
+//   const nmB = ar.builder(DataType.UTF8, 3)
+//   nmB.appendString("a"); nmB.appendNull(); nmB.appendString("c")
+//
+//   const batch = ar.batch(sch, [idB.finish(), nmB.finish()])
+//   println(string(batch.numRows()) + " rows x " + string(batch.numColumns()))
+//
+//   batch.close(); sch.close(); f1.close(); f2.close()
+
+import { c, LibHandle, CFunc, CPtr, CSig } from "std/chuksToC"
+import { r } from "std/chuksToRust"
+import { ArrowSchema, ArrowArray } from "std/chuksArrow"
+import { strings } from "std/strings"
+
+// ── DataType ────────────────────────────────────────────────────────
+//
+// CDI format codes per the Arrow C Data Interface spec. These strings
+// are accepted by Arrow.field / Arrow.builder and returned by Array /
+// Schema accessors.
+
+export class DataType {
+    static const INT8: string = "c"
+    static const INT16: string = "s"
+    static const INT32: string = "i"
+    static const INT64: string = "l"
+    static const UINT8: string = "C"
+    static const UINT16: string = "S"
+    static const UINT32: string = "I"
+    static const UINT64: string = "L"
+    static const FLOAT32: string = "f"
+    static const FLOAT64: string = "g"
+    static const BOOL: string = "b"
+    static const UTF8: string = "u"
+    static const LARGE_UTF8: string = "U"
+    static const BINARY: string = "z"
+    static const LARGE_BINARY: string = "Z"
+    static const NULL: string = "n"
+
+    /*
+     True when `code` is a fixed-width integer type (signed or unsigned).
+     */
+    static isInteger(code: string): bool {
+        return code == DataType.INT8 || code == DataType.INT16 ||
+        code == DataType.INT32 || code == DataType.INT64 ||
+        code == DataType.UINT8 || code == DataType.UINT16 ||
+        code == DataType.UINT32 || code == DataType.UINT64
+    }
+
+    /*
+     True for "f" (float32) and "g" (float64).
+     */
+    static isFloat(code: string): bool {
+        return code == DataType.FLOAT32 || code == DataType.FLOAT64
+    }
+
+    static isString(code: string): bool {
+        return code == DataType.UTF8 || code == DataType.LARGE_UTF8
+    }
+
+    static isBinary(code: string): bool {
+        return code == DataType.BINARY || code == DataType.LARGE_BINARY ||
+        DataType.isFixedSizeBinary(code)
+    }
+
+    /*
+     Build the parameterized FixedSizeBinary type code. Every value in a
+     FixedSizeBinary column is exactly `n` bytes — useful for UUIDs,
+     hashes, IP addresses, etc.
+     */
+    static fixedSizeBinary(n: int): string {
+        if (n <= 0) {
+            throw new Error("chuks_arrow: DataType.fixedSizeBinary requires n > 0")
+        }
+        return "w:" + string(n)
+    }
+
+    /*
+     Build a Decimal128(precision, scale) type code. `precision` must be
+     in 1..=38; `scale` is the number of digits to the right of the
+     decimal point (may be 0).
+     */
+    static decimal128(precision: int, scale: int): string {
+        if (precision < 1 || precision > 38) {
+            throw new Error("chuks_arrow: decimal128 precision must be 1..=38")
+        }
+        return "d:" + string(precision) + "," + string(scale)
+    }
+
+    static isFixedSizeBinary(code: string): bool {
+        return strings.startsWith(code, "w:")
+    }
+
+    static isDecimal(code: string): bool {
+        return strings.startsWith(code, "d:")
+    }
+
+    // ── A4: Temporal / Decimal256 / Nested type codes ───────────────
+    static const DATE32: string = "tdD"        // i32 days since 1970-01-01
+    static const DATE64: string = "tdm"        // i64 milliseconds since 1970-01-01
+    static const TIME32_MS: string = "ttm"     // i32 ms since midnight
+    static const TIME64_US: string = "ttu"     // i64 microseconds since midnight
+    static const TIME64_NS: string = "ttn"     // i64 nanoseconds since midnight
+    static const DURATION_S: string = "tDs"
+    static const DURATION_MS: string = "tDm"
+    static const DURATION_US: string = "tDu"
+    static const DURATION_NS: string = "tDn"
+    static const INTERVAL_YEAR_MONTH: string = "tiM" // i32 months
+    static const STRUCT: string = "+s"
+    static const UNION_SPARSE: string = "+us"
+    static const UNION_DENSE: string = "+ud"
+
+    /*
+     Build a Timestamp type code.
+     `unit` is one of "s", "m" (ms), "u" (us), "n" (ns).
+     `tz` is an IANA tz name (e.g. "UTC", "America/New_York") or "" for
+     naive (no timezone).
+     */
+    static timestamp(unit: string, tz: string): string {
+        if (unit != "s" && unit != "m" && unit != "u" && unit != "n") {
+            throw new Error(
+                "chuks_arrow: timestamp unit must be one of s/m/u/n")
+        }
+        return "ts" + unit + ":" + tz
+    }
+
+    /*
+     Build a Decimal256(precision, scale) type code. `precision` must be
+     in 1..=76; `scale` is the number of digits to the right of the
+     decimal point (may be 0). Use when Decimal128's 38-digit limit is
+     insufficient.
+     */
+    static decimal256(precision: int, scale: int): string {
+        if (precision < 1 || precision > 76) {
+            throw new Error("chuks_arrow: decimal256 precision must be 1..=76")
+        }
+        return "D:" + string(precision) + "," + string(scale)
+    }
+
+    /*
+     Build a List<child> type code (32-bit offsets).
+     */
+    static list(child: string): string {
+        return "+l:" + child
+    }
+
+    /*
+     Build a LargeList<child> type code (64-bit offsets). Use when the
+     total values in a single chunk exceed 2^31.
+     */
+    static largeList(child: string): string {
+        return "+L:" + child
+    }
+
+    /*
+     Build a FixedSizeList<n,child> type code — every value has exactly
+     `n` children. Common for embedding vectors (size = dim).
+     */
+    static fixedSizeList(n: int, child: string): string {
+        if (n <= 0) {
+            throw new Error("chuks_arrow: fixedSizeList requires n > 0")
+        }
+        return "+w:" + string(n) + "," + child
+    }
+
+    /*
+     Build a Dictionary<key,value> type code. `keyCode` may be any signed
+     or unsigned integer code (`c`/`s`/`i`/`l` or `C`/`S`/`I`/`L` — i.e.
+     Int8/16/32/64 or UInt8/16/32/64); `valueCode` is arbitrary.
+     */
+    static dictionary(keyCode: string, valueCode: string): string {
+        if (keyCode != "c" && keyCode != "s" && keyCode != "i" && keyCode != "l" &&
+            keyCode != "C" && keyCode != "S" && keyCode != "I" && keyCode != "L") {
+                throw new Error(
+                    "chuks_arrow: dictionary key code must be one of c/s/i/l/C/S/I/L")
+            }
+            return "+d:" + keyCode + "," + valueCode
+        }
+
+        /*
+         Build a Map<K,V> type code. Entries are stored as a non-nullable
+         Struct{keys: K (non-null), values: V (nullable)}.
+         */
+        static map(keyCode: string, valueCode: string): string {
+            return "+m:" + keyCode + "," + valueCode
+        }
+
+        static isDate(code: string): bool {
+            return code == DataType.DATE32 || code == DataType.DATE64
+        }
+
+        static isTime(code: string): bool {
+            return code == DataType.TIME32_MS || code == DataType.TIME64_US ||
+            code == DataType.TIME64_NS
+        }
+
+        static isTimestamp(code: string): bool {
+            return strings.startsWith(code, "ts")
+        }
+
+        static isDuration(code: string): bool {
+            return code == DataType.DURATION_S || code == DataType.DURATION_MS ||
+            code == DataType.DURATION_US || code == DataType.DURATION_NS
+        }
+
+        static isInterval(code: string): bool {
+            return code == DataType.INTERVAL_YEAR_MONTH
+        }
+
+        static isTemporal(code: string): bool {
+            return DataType.isDate(code) || DataType.isTime(code) ||
+            DataType.isTimestamp(code) || DataType.isDuration(code) ||
+            DataType.isInterval(code)
+        }
+
+        static isDecimal256(code: string): bool {
+            return strings.startsWith(code, "D:")
+        }
+
+        static isList(code: string): bool {
+            return strings.startsWith(code, "+l:")
+        }
+
+        static isLargeList(code: string): bool {
+            return strings.startsWith(code, "+L:")
+        }
+
+        static isFixedSizeList(code: string): bool {
+            return strings.startsWith(code, "+w:")
+        }
+
+        static isStruct(code: string): bool {
+            return code == DataType.STRUCT
+        }
+
+        static isDictionary(code: string): bool {
+            return strings.startsWith(code, "+d:")
+        }
+
+        static isMap(code: string): bool {
+            return strings.startsWith(code, "+m:")
+        }
+
+        static isUnion(code: string): bool {
+            return code == DataType.UNION_SPARSE || code == DataType.UNION_DENSE
+        }
+
+        static isNested(code: string): bool {
+            return DataType.isList(code) || DataType.isLargeList(code) ||
+            DataType.isFixedSizeList(code) || DataType.isStruct(code) ||
+            DataType.isDictionary(code) || DataType.isMap(code) ||
+            DataType.isUnion(code)
+        }
+    }
+
+    // ── Aggregate / Join opcodes (Phase A3) ────────────────────────────
+
+    /*
+     Aggregate function codes used by Arrow.agg() and Arrow.groupBy(). Stable
+     wire constants — do not renumber.
+     */
+    export class Agg {
+        static const SUM: int = 0
+        static const MIN: int = 1
+        static const MAX: int = 2
+        static const MEAN: int = 3
+        static const COUNT: int = 4
+    }
+
+    /*
+     Hash-join kind codes used by Arrow.hashJoin().
+     */
+    export class JoinKind {
+        static const INNER: int = 0
+        static const LEFT: int = 1
+        static const RIGHT: int = 2
+        static const OUTER: int = 3
+    }
+
+    // ── Field ──────────────────────────────────────────────────────────
+
+    export class Field {
+        var _ptr: CPtr
+        var _ar: Arrow
+        var _closed: bool
+
+        constructor(ptr: CPtr, ar: Arrow) {
+            this._ptr = ptr
+            this._ar = ar
+            this._closed = false
+        }
+
+        public name(): string {
+            this.__checkOpen()
+            return this._ar._fieldName(this._ptr)
+        }
+
+        public typeCode(): string {
+            this.__checkOpen()
+            return this._ar._fieldTypeCode(this._ptr)
+        }
+
+        public nullable(): bool {
+            this.__checkOpen()
+            return this._ar._fieldNullable(this._ptr)
+        }
+
+        /*
+         Returns the field metadata as a "key=value,key=value" string
+         (empty when no metadata). Order is sorted by key.
+         */
+        public metadata(): string {
+            this.__checkOpen()
+            return this._ar._fieldMetadata(this._ptr)
+        }
+
+        public handle(): CPtr {
+            return this._ptr
+        }
+
+        public close(): void {
+            if (this._closed) { return }
+            this._closed = true
+            this._ar._freeField(this._ptr)
+        }
+
+        private __checkOpen(): void {
+            if (this._closed) {
+                throw new Error("chuks_arrow: Field is closed")
+            }
+        }
+    }
+
+    // ── Schema ─────────────────────────────────────────────────────────
+
+    export class Schema {
+        var _ptr: CPtr
+        var _ar: Arrow
+        var _closed: bool
+
+        constructor(ptr: CPtr, ar: Arrow) {
+            this._ptr = ptr
+            this._ar = ar
+            this._closed = false
+        }
+
+        public fieldCount(): int {
+            this.__checkOpen()
+            return this._ar._schemaNFields(this._ptr)
+        }
+
+        public fieldName(i: int): string {
+            this.__checkOpen()
+            return this._ar._schemaFieldName(this._ptr, i)
+        }
+
+        public fieldTypeCode(i: int): string {
+            this.__checkOpen()
+            return this._ar._schemaFieldTypeCode(this._ptr, i)
+        }
+
+        public fieldNullable(i: int): bool {
+            this.__checkOpen()
+            return this._ar._schemaFieldNullable(this._ptr, i)
+        }
+
+        public metadata(): string {
+            this.__checkOpen()
+            return this._ar._schemaMetadata(this._ptr)
+        }
+
+        public handle(): CPtr {
+            return this._ptr
+        }
+
+        public close(): void {
+            if (this._closed) { return }
+            this._closed = true
+            this._ar._freeSchema(this._ptr)
+        }
+
+        private __checkOpen(): void {
+            if (this._closed) {
+                throw new Error("chuks_arrow: Schema is closed")
+            }
+        }
+    }
+
+    // ── Builder ────────────────────────────────────────────────────────
+
+    export class Builder {
+        var _ptr: CPtr
+        var _ar: Arrow
+        var _typeCode: string
+        var _consumed: bool
+
+        constructor(ptr: CPtr, ar: Arrow, typeCode: string) {
+            this._ptr = ptr
+            this._ar = ar
+            this._typeCode = typeCode
+            this._consumed = false
+        }
+
+        public typeCode(): string {
+            return this._typeCode
+        }
+
+        public len(): int {
+            this.__checkOpen()
+            return this._ar._builderLen(this._ptr)
+        }
+
+        /*
+         Append a signed integer. Valid for INT8/16/32/64, UINT8/16/32/64,
+         and BOOL (any non-zero value becomes true).
+         */
+        public appendInt(v: int): void {
+            this.__checkOpen()
+            this._ar._builderAppendInt(this._ptr, v, this._typeCode)
+        }
+
+        /*
+         Append a floating-point value. Valid for FLOAT32 / FLOAT64.
+         */
+        public appendFloat(v: float): void {
+            this.__checkOpen()
+            this._ar._builderAppendFloat(this._ptr, v, this._typeCode)
+        }
+
+        /*
+         Bulk-append a slice of ints. Single FFI call for the whole batch:
+         Chuks Go-side memcpy into a C buffer, then one shim invocation.
+         Valid for INT8/16/32/64, UINT8/16/32/64, and BOOL (non-zero = true).
+         Returns the number of values appended.
+         */
+        public appendInts(values: []int): int {
+            this.__checkOpen()
+            const n: int = values.length
+            if (n == 0) { return 0 }
+            const buf: CPtr = c.alloc(n * 8)
+            c.writeInt64Slice(buf, values)
+            this._ar._builderAppendInt64Slice(this._ptr, buf, n, this._typeCode)
+            buf.free()
+            return n
+        }
+
+        /*
+         Bulk-append a slice of floats. Single FFI call.
+         Valid for FLOAT32 / FLOAT64. Returns count appended.
+         */
+        public appendFloats(values: []float): int {
+            this.__checkOpen()
+            const n: int = values.length
+            if (n == 0) { return 0 }
+            const buf: CPtr = c.alloc(n * 8)
+            c.writeDoubleSlice(buf, values)
+            this._ar._builderAppendFloat64Slice(this._ptr, buf, n, this._typeCode)
+            buf.free()
+            return n
+        }
+
+        /*
+         Bulk-append from a raw contiguous f32 buffer — the zero-copy input side
+         of the f32 tensor path (no f64 detour). `buf` is a *const f32 CPtr of
+         `n` values; the caller owns/frees it. Valid for FLOAT32 / FLOAT64.
+         */
+        public appendFloat32Buf(buf: CPtr, n: int): int {
+            this.__checkOpen()
+            if (n <= 0) { return 0 }
+            this._ar._builderAppendFloat32Slice(this._ptr, buf, n)
+            return n
+        }
+
+        /*
+         Append a string. Valid for UTF8 / LARGE_UTF8.
+         */
+        public appendString(v: string): void {
+            this.__checkOpen()
+            this._ar._builderAppendString(this._ptr, v, this._typeCode)
+        }
+
+        /*
+         Bulk-append a slice of strings. Single FFI call for the whole batch:
+         Chuks Go-side packs offsets + concatenated UTF-8 bytes into two C
+         buffers, then one shim invocation iterates them in Rust.
+         Valid for UTF8 / LARGE_UTF8. Returns count appended.
+         */
+        public appendStrings(values: []string): int {
+            this.__checkOpen()
+            const n: int = values.length
+            if (n == 0) { return 0 }
+            const totalBytes: int = c.stringsByteLength(values)
+            const offsetsBuf: CPtr = c.alloc((n + 1) * 4)
+            var bytesAlloc: int = totalBytes
+            if (bytesAlloc == 0) { bytesAlloc = 1 }
+            const bytesBuf: CPtr = c.alloc(bytesAlloc)
+            c.packStrings(offsetsBuf, bytesBuf, values)
+            this._ar._builderAppendUtf8Slice(this._ptr, offsetsBuf, n, bytesBuf, totalBytes, this._typeCode)
+            offsetsBuf.free()
+            bytesBuf.free()
+            return n
+        }
+
+        public appendBool(v: bool): void {
+            this.appendInt(v ? 1 : 0)
+        }
+
+        /*
+         Append a single binary value (one Array slot). Each int in `bytes`
+         is a byte value in 0..255. Valid for BINARY, LARGE_BINARY, and
+         FIXED_SIZE_BINARY. For FIXED_SIZE_BINARY, `bytes.length` must
+         equal the type's declared width.
+         */
+        public appendBytes(bytes: []int): void {
+            this.__checkOpen()
+            // Fast path: pack the byte values into a contiguous int64 buffer
+            // via a single Go-side memcpy, then hand it to the shim. Each
+            // int64 slot carries one byte (low octet); the shim narrows on
+            // the Rust side. The AOT runtime's typed-slice fast path makes
+            // this a single `copy()` with no per-element boxing.
+            const n: int = bytes.length
+            const buf: CPtr = c.alloc(n * 8)
+            if (n > 0) {
+                c.writeInt64Slice(buf, bytes)
+            }
+            const rc: int = this._ar._builder_append_bytes_from_i64.call(
+                [this._ptr.handle(), buf.handle(), n])
+            buf.free()
+            if (rc != 0) {
+                throw new Error("chuks_arrow: appendBytes failed (typeCode=" + this._typeCode + ", rc=" + string(rc) + ")")
+            }
+        }
+
+        /*
+         Append a Decimal128 value from its string representation, e.g.
+         "1234.56" or "-0.001". Valid only when the builder was created
+         with a Decimal128 type code from DataType.decimal128(p, s). The
+         value is rescaled to match the builder's configured scale.
+         */
+        public appendDecimal(v: string): void {
+            this.__checkOpen()
+            const rc: int = this._ar._builder_append_decimal.call(
+                [this._ptr.handle(), v])
+            if (rc != 0) {
+                throw new Error("chuks_arrow: appendDecimal failed (typeCode=" + this._typeCode + ", value=" + v + ", rc=" + string(rc) + ")")
+            }
+        }
+
+        /*
+         Append a null slot. Valid for any nullable type.
+         */
+        public appendNull(): void {
+            this.__checkOpen()
+            this._ar._builderAppendNull(this._ptr, this._typeCode)
+        }
+
+        /*
+         Consume the builder, returning an immutable Array. The Builder
+         handle is freed by this call — do NOT call close() afterwards.
+         */
+        public finish(): Array {
+            this.__checkOpen()
+            this._consumed = true
+            return this._ar._builderFinish(this._ptr, this._typeCode)
+        }
+
+        /*
+         Discard the builder without producing an Array. Safe to call after
+         finish() — it becomes a no-op.
+         */
+        public close(): void {
+            if (this._consumed) { return }
+            this._consumed = true
+            this._ar._freeBuilder(this._ptr)
+        }
+
+        private __checkOpen(): void {
+            if (this._consumed) {
+                throw new Error("chuks_arrow: Builder already finished/closed")
+            }
+        }
+    }
+
+    // ── Array ──────────────────────────────────────────────────────────
+
+    @iterationCost("warning", "Iterating an Arrow Array cell-by-cell (.getInt/.getFloat/.getString) is ~100-1000x slower than bulk conversion. Hand the array to chuks_polars as a Series for vectorized ops.", "polars.fromArrow(arr)  // bulk into Series", "arr.toFloats() / arr.toInts()  // bulk if available")
+    export class Array {
+        var _ptr: CPtr
+        var _ar: Arrow
+        var _closed: bool
+
+        constructor(ptr: CPtr, ar: Arrow) {
+            this._ptr = ptr
+            this._ar = ar
+            this._closed = false
+        }
+
+        public len(): int {
+            this.__checkOpen()
+            return this._ar._arrayLen(this._ptr)
+        }
+
+        public nullCount(): int {
+            this.__checkOpen()
+            return this._ar._arrayNullCount(this._ptr)
+        }
+
+        public typeCode(): string {
+            this.__checkOpen()
+            return this._ar._arrayTypeCode(this._ptr)
+        }
+
+        public isNull(i: int): bool {
+            this.__checkOpen()
+            return this._ar._arrayIsNull(this._ptr, i)
+        }
+
+        /*
+         Read an integer cell. Throws if i is null or the underlying
+         column is not an integer / bool type. Always check `isNull(i)`
+         first when the column is nullable.
+         */
+        public getInt(i: int): int {
+            this.__checkOpen()
+            return this._ar._arrayGetInt(this._ptr, i)
+        }
+
+        public getFloat(i: int): float {
+            this.__checkOpen()
+            return this._ar._arrayGetFloat(this._ptr, i)
+        }
+
+        /*
+         Raw pointer to this array's contiguous f32 values buffer (zero-copy).
+         Only valid for a FLOAT32 array; returns a NULL CPtr otherwise. The
+         pointer is borrowed — it stays valid only while this Array is alive
+         (do not close the array until done reading). Pair with len().
+         */
+        public valuesF32Ptr(): CPtr {
+            this.__checkOpen()
+            return this._ar._arrayValuesF32(this._ptr)
+        }
+
+        public getString(i: int): string {
+            this.__checkOpen()
+            return this._ar._arrayGetString(this._ptr, i)
+        }
+
+        /*
+         Read a binary cell as a []int of byte values (0..255). Valid for
+         BINARY, LARGE_BINARY, and FIXED_SIZE_BINARY columns.
+         */
+        public getBytes(i: int): []int {
+            this.__checkOpen()
+            return this._ar._arrayGetBytes(this._ptr, i)
+        }
+
+        /*
+         Read a Decimal128 cell as its string representation, e.g. "1234.56".
+         */
+        public getDecimal(i: int): string {
+            this.__checkOpen()
+            return this._ar._arrayGetDecimal(this._ptr, i)
+        }
+
+        public getBool(i: int): bool {
+            return this.getInt(i) != 0
+        }
+
+        public handle(): CPtr {
+            return this._ptr
+        }
+
+        public close(): void {
+            if (this._closed) { return }
+            this._closed = true
+            this._ar._freeArray(this._ptr)
+        }
+
+        private __checkOpen(): void {
+            if (this._closed) {
+                throw new Error("chuks_arrow: Array is closed")
+            }
+        }
+    }
+
+    // ── RecordBatch ────────────────────────────────────────────────────
+
+    @iterationCost("warning", "Iterating a RecordBatch column-by-column and reading each cell is ~100-1000x slower than bulk conversion. Convert the whole batch to a Polars DataFrame in one call.", "polars.fromArrowBatch(rb)  // bulk into DataFrame", "rb.column(i)  // grab a single column as Array first")
+    export class RecordBatch {
+        var _ptr: CPtr
+        var _ar: Arrow
+        var _closed: bool
+
+        constructor(ptr: CPtr, ar: Arrow) {
+            this._ptr = ptr
+            this._ar = ar
+            this._closed = false
+        }
+
+        public numRows(): int {
+            this.__checkOpen()
+            return this._ar._batchNumRows(this._ptr)
+        }
+
+        public numColumns(): int {
+            this.__checkOpen()
+            return this._ar._batchNumColumns(this._ptr)
+        }
+
+        /*
+         Returns the batch's schema as a NEW Schema handle that the caller
+         must close().
+         */
+        public schema(): Schema {
+            this.__checkOpen()
+            return this._ar._batchSchema(this._ptr)
+        }
+
+        /*
+         Returns column `i` as a NEW Array handle that the caller must close().
+         */
+        public column(i: int): Array {
+            this.__checkOpen()
+            return this._ar._batchColumn(this._ptr, i)
+        }
+
+        public handle(): CPtr {
+            return this._ptr
+        }
+
+        public close(): void {
+            if (this._closed) { return }
+            this._closed = true
+            this._ar._freeBatch(this._ptr)
+        }
+
+        private __checkOpen(): void {
+            if (this._closed) {
+                throw new Error("chuks_arrow: RecordBatch is closed")
+            }
+        }
+    }
+
+    // ── Table ──────────────────────────────────────────────────────────
+
+    @iterationCost("warning", "Iterating an Arrow Table batch-by-batch and cell-by-cell is ~100-1000x slower than bulk conversion. Hand the whole table to chuks_polars / chuks_duckdb for vectorized analytics.", "polars.fromArrowTable(tbl)  // bulk into DataFrame", "tbl.batches()  // walk batches, convert each in bulk")
+    export class Table {
+        var _ptr: CPtr
+        var _ar: Arrow
+        var _closed: bool
+
+        constructor(ptr: CPtr, ar: Arrow) {
+            this._ptr = ptr
+            this._ar = ar
+            this._closed = false
+        }
+
+        public numRows(): int {
+            this.__checkOpen()
+            return this._ar._tableNumRows(this._ptr)
+        }
+
+        public numColumns(): int {
+            this.__checkOpen()
+            return this._ar._tableNumColumns(this._ptr)
+        }
+
+        public numBatches(): int {
+            this.__checkOpen()
+            return this._ar._tableNumBatches(this._ptr)
+        }
+
+        public schema(): Schema {
+            this.__checkOpen()
+            return this._ar._tableSchema(this._ptr)
+        }
+
+        public batch(i: int): RecordBatch {
+            this.__checkOpen()
+            return this._ar._tableBatch(this._ptr, i)
+        }
+
+        public handle(): CPtr {
+            return this._ptr
+        }
+
+        public close(): void {
+            if (this._closed) { return }
+            this._closed = true
+            this._ar._freeTable(this._ptr)
+        }
+
+        private __checkOpen(): void {
+            if (this._closed) {
+                throw new Error("chuks_arrow: Table is closed")
+            }
+        }
+    }
+
+    // ── Arrow facade ───────────────────────────────────────────────────
+
+    export class Arrow {
+        var _lib: LibHandle
+
+        // Field
+        var _field_new: CFunc
+        var _field_name: CFunc
+        var _field_type_code: CFunc
+        var _field_nullable: CFunc
+        var _field_metadata_kv: CFunc
+        var _free_field: CFunc
+
+        // Schema (+ builder)
+        var _schema_builder_new: CFunc
+        var _schema_builder_add_field: CFunc
+        var _schema_builder_finish: CFunc
+        var _free_schema_builder: CFunc
+        var _schema_n_fields: CFunc
+        var _schema_field_name: CFunc
+        var _schema_field_type_code: CFunc
+        var _schema_field_nullable: CFunc
+        var _schema_metadata_kv: CFunc
+        var _free_schema: CFunc
+
+        // Builder
+        var _builder_new: CFunc
+        var _builder_append_int: CFunc
+        var _builder_append_float: CFunc
+        var _builder_append_string: CFunc
+        var _builder_append_bytes: CFunc
+        var _builder_append_null: CFunc
+        var _builder_append_int64_slice: CFunc
+        var _builder_append_float64_slice: CFunc
+        var _builder_append_float32_slice: CFunc
+        var _builder_append_utf8_slice: CFunc
+        var _builder_len: CFunc
+        var _builder_finish: CFunc
+        var _free_builder: CFunc
+
+        // Array
+        var _array_null: CFunc
+        var _array_len: CFunc
+        var _array_null_count: CFunc
+        var _array_type_code: CFunc
+        var _array_is_null: CFunc
+        var _array_get_int: CFunc
+        var _array_get_float: CFunc
+        var _array_values_f32: CFunc
+        var _array_get_string: CFunc
+        var _array_get_bytes: CFunc
+        var _free_array: CFunc
+
+        // RecordBatch (+ builder)
+        var _batch_builder_new: CFunc
+        var _batch_builder_add_array: CFunc
+        var _batch_builder_finish: CFunc
+        var _free_batch_builder: CFunc
+        var _batch_num_rows: CFunc
+        var _batch_num_columns: CFunc
+        var _batch_schema: CFunc
+        var _batch_column: CFunc
+        var _free_batch: CFunc
+
+        // Table (+ builder)
+        var _table_builder_new: CFunc
+        var _table_builder_add_batch: CFunc
+        var _table_builder_finish: CFunc
+        var _free_table_builder: CFunc
+        var _table_num_rows: CFunc
+        var _table_num_columns: CFunc
+        var _table_num_batches: CFunc
+        var _table_schema: CFunc
+        var _table_batch: CFunc
+        var _free_table: CFunc
+
+        // CDI
+        var _array_export: CFunc
+        var _array_import: CFunc
+
+        // Decimal128 (parameterized via type code "d:P,S")
+        var _builder_append_decimal: CFunc
+        var _array_get_decimal: CFunc
+
+        // FixedSizeBinary / Binary append from i64-stride buffer
+        var _builder_append_bytes_from_i64: CFunc
+
+        // Hex-string transport for byte builders (AOT-safe).
+        var _builder_append_bytes_hex: CFunc
+
+        // Hex-based byte reader (avoids unaligned int reads in callers)
+        var _array_get_bytes_hex: CFunc
+
+        // IPC / Feather (Arrow File format)
+        var _table_write_ipc: CFunc
+        var _table_write_ipc_compressed: CFunc
+        var _table_read_ipc: CFunc
+
+        // Parquet (Phase A5)
+        var _table_write_parquet: CFunc
+        var _table_read_parquet: CFunc
+        var _table_read_parquet_limited: CFunc
+        var _parquet_metadata: CFunc
+
+        // Flight RPC (Phase A5)
+        var _flight_server_start: CFunc
+        var _flight_server_addr: CFunc
+        var _flight_server_put: CFunc
+        var _flight_server_remove: CFunc
+        var _flight_server_stop: CFunc
+        var _flight_client_connect: CFunc
+        var _flight_client_do_get: CFunc
+        var _flight_client_do_put: CFunc
+        var _flight_client_list_flights: CFunc
+        var _flight_client_close: CFunc
+
+        // Compute kernels (Phase A3)
+        var _compute_filter: CFunc
+        var _compute_filter_batch: CFunc
+        var _compute_take: CFunc
+        var _compute_take_batch: CFunc
+        var _compute_cast: CFunc
+        var _compute_sort: CFunc
+        var _compute_sort_indices: CFunc
+        var _compute_sort_batch: CFunc
+        var _compute_eq: CFunc
+        var _compute_neq: CFunc
+        var _compute_lt: CFunc
+        var _compute_lte: CFunc
+        var _compute_gt: CFunc
+        var _compute_gte: CFunc
+        var _compute_add: CFunc
+        var _compute_sub: CFunc
+        var _compute_mul: CFunc
+        var _compute_div: CFunc
+        var _compute_and: CFunc
+        var _compute_or: CFunc
+        var _compute_not: CFunc
+        var _compute_str_length: CFunc
+        var _compute_str_contains: CFunc
+        var _compute_str_starts_with: CFunc
+        var _compute_str_ends_with: CFunc
+        var _compute_str_lower: CFunc
+        var _compute_str_upper: CFunc
+        var _compute_agg: CFunc
+        var _compute_agg_f64: CFunc
+        var _compute_agg_i64: CFunc
+        var _compute_group_by: CFunc
+        var _compute_hash_join: CFunc
+
+        // A4: nested type constructors / accessors
+        var _array_list_new: CFunc
+        var _array_fixed_size_list_new: CFunc
+        var _array_list_child: CFunc
+        var _array_list_value_len: CFunc
+        var _struct_builder_new: CFunc
+        var _struct_builder_add_field: CFunc
+        var _struct_builder_finish: CFunc
+        var _struct_builder_free: CFunc
+        var _array_struct_n_fields: CFunc
+        var _array_struct_field_name: CFunc
+        var _array_struct_field: CFunc
+        var _array_struct_field_by_name: CFunc
+        var _array_dictionary_new: CFunc
+        var _array_dictionary_indices: CFunc
+        var _array_dictionary_values: CFunc
+        // A4.2: Map + Union (v1.1.0)
+        var _array_map_new: CFunc
+        var _array_map_keys: CFunc
+        var _array_map_values: CFunc
+        var _array_map_value_len: CFunc
+        var _union_builder_new: CFunc
+        var _union_builder_add_field: CFunc
+        var _union_builder_finish_sparse: CFunc
+        var _union_builder_free: CFunc
+        var _array_union_n_fields: CFunc
+        var _array_union_field_name: CFunc
+        var _array_union_field: CFunc
+        var _array_union_type_id_at: CFunc
+
+        // Misc
+        var _free_string: CFunc
+        var _version_fn: CFunc
+
+        /*
+         Build (or reuse cached) the shim cdylib at `shimManifestDir` and
+         load it. `shimManifestDir` is the directory containing Cargo.toml.
+         
+         When called with no argument, defaults to the package's install
+         directory (`chuks_packages/@chuks/arrow`), where the registry-shipped
+         prebuilt (`.prebuilt/<os>-<arch>/lib*.{dylib|so|dll}`) is
+         auto-discovered by `r.cargoBuild`. Pass an explicit absolute path
+         only when developing the shim locally.
+         */
+        constructor(shimManifestDir: string = "chuks_packages/@chuks/arrow") {
+            const libPath: string = r.cargoBuild(shimManifestDir, true)
+            this._lib = c.load(libPath)
+            const L: LibHandle = this._lib
+
+            // Field
+            this._field_new = L.symbol("ar_field_new",
+                new CSig([CSig.T_CSTRING, CSig.T_CSTRING, CSig.T_INT, CSig.T_CSTRING], CSig.T_PTR))
+            this._field_name = L.symbol("ar_field_name", new CSig([CSig.T_PTR], CSig.T_PTR))
+            this._field_type_code = L.symbol("ar_field_type_code", new CSig([CSig.T_PTR], CSig.T_PTR))
+            this._field_nullable = L.symbol("ar_field_nullable", new CSig([CSig.T_PTR], CSig.T_INT))
+            this._field_metadata_kv = L.symbol("ar_field_metadata_kv", new CSig([CSig.T_PTR], CSig.T_PTR))
+            this._free_field = L.symbol("ar_free_field", new CSig([CSig.T_PTR], CSig.T_VOID))
+
+            // Schema builder + accessors
+            this._schema_builder_new = L.symbol("ar_schema_builder_new", new CSig([], CSig.T_PTR))
+            this._schema_builder_add_field = L.symbol("ar_schema_builder_add_field",
+                new CSig([CSig.T_PTR, CSig.T_PTR], CSig.T_INT))
+            this._schema_builder_finish = L.symbol("ar_schema_builder_finish",
+                new CSig([CSig.T_PTR, CSig.T_CSTRING], CSig.T_PTR))
+            this._free_schema_builder = L.symbol("ar_free_schema_builder",
+                new CSig([CSig.T_PTR], CSig.T_VOID))
+            this._schema_n_fields = L.symbol("ar_schema_n_fields", new CSig([CSig.T_PTR], CSig.T_INT))
+            this._schema_field_name = L.symbol("ar_schema_field_name",
+                new CSig([CSig.T_PTR, CSig.T_INT], CSig.T_PTR))
+            this._schema_field_type_code = L.symbol("ar_schema_field_type_code",
+                new CSig([CSig.T_PTR, CSig.T_INT], CSig.T_PTR))
+            this._schema_field_nullable = L.symbol("ar_schema_field_nullable",
+                new CSig([CSig.T_PTR, CSig.T_INT], CSig.T_INT))
+            this._schema_metadata_kv = L.symbol("ar_schema_metadata_kv",
+                new CSig([CSig.T_PTR], CSig.T_PTR))
+            this._free_schema = L.symbol("ar_free_schema", new CSig([CSig.T_PTR], CSig.T_VOID))
+
+            // Builder
+            this._builder_new = L.symbol("ar_builder_new",
+                new CSig([CSig.T_CSTRING, CSig.T_INT], CSig.T_PTR))
+            this._builder_append_int = L.symbol("ar_builder_append_int",
+                new CSig([CSig.T_PTR, CSig.T_INT64], CSig.T_INT))
+            this._builder_append_float = L.symbol("ar_builder_append_float",
+                new CSig([CSig.T_PTR, CSig.T_DOUBLE], CSig.T_INT))
+            this._builder_append_string = L.symbol("ar_builder_append_string",
+                new CSig([CSig.T_PTR, CSig.T_CSTRING], CSig.T_INT))
+            this._builder_append_bytes = L.symbol("ar_builder_append_bytes",
+                new CSig([CSig.T_PTR, CSig.T_PTR, CSig.T_INT], CSig.T_INT))
+            this._builder_append_null = L.symbol("ar_builder_append_null",
+                new CSig([CSig.T_PTR], CSig.T_INT))
+            this._builder_append_int64_slice = L.symbol("ar_builder_append_int64_slice",
+                new CSig([CSig.T_PTR, CSig.T_PTR, CSig.T_INT], CSig.T_INT))
+            this._builder_append_float64_slice = L.symbol("ar_builder_append_float64_slice",
+                new CSig([CSig.T_PTR, CSig.T_PTR, CSig.T_INT], CSig.T_INT))
+            this._builder_append_float32_slice = L.symbol("ar_builder_append_float32_slice",
+                new CSig([CSig.T_PTR, CSig.T_PTR, CSig.T_INT], CSig.T_INT))
+            this._builder_append_utf8_slice = L.symbol("ar_builder_append_utf8_slice",
+                new CSig([CSig.T_PTR, CSig.T_PTR, CSig.T_INT, CSig.T_PTR, CSig.T_INT], CSig.T_INT))
+            this._builder_len = L.symbol("ar_builder_len", new CSig([CSig.T_PTR], CSig.T_INT))
+            this._builder_finish = L.symbol("ar_builder_finish", new CSig([CSig.T_PTR], CSig.T_PTR))
+            this._free_builder = L.symbol("ar_free_builder", new CSig([CSig.T_PTR], CSig.T_VOID))
+
+            // Array
+            this._array_null = L.symbol("ar_array_null", new CSig([CSig.T_INT], CSig.T_PTR))
+            this._array_len = L.symbol("ar_array_len", new CSig([CSig.T_PTR], CSig.T_INT))
+            this._array_null_count = L.symbol("ar_array_null_count", new CSig([CSig.T_PTR], CSig.T_INT))
+            this._array_type_code = L.symbol("ar_array_type_code", new CSig([CSig.T_PTR], CSig.T_PTR))
+            this._array_is_null = L.symbol("ar_array_is_null",
+                new CSig([CSig.T_PTR, CSig.T_INT], CSig.T_INT))
+            this._array_get_int = L.symbol("ar_array_get_int",
+                new CSig([CSig.T_PTR, CSig.T_INT, CSig.T_PTR], CSig.T_INT))
+            this._array_get_float = L.symbol("ar_array_get_float",
+                new CSig([CSig.T_PTR, CSig.T_INT, CSig.T_PTR], CSig.T_INT))
+            this._array_values_f32 = L.symbol("ar_array_values_f32",
+                new CSig([CSig.T_PTR], CSig.T_PTR))
+            this._array_get_string = L.symbol("ar_array_get_string",
+                new CSig([CSig.T_PTR, CSig.T_INT], CSig.T_PTR))
+            this._array_get_bytes = L.symbol("ar_array_get_bytes",
+                new CSig([CSig.T_PTR, CSig.T_INT, CSig.T_PTR, CSig.T_INT], CSig.T_INT))
+            this._free_array = L.symbol("ar_free_array", new CSig([CSig.T_PTR], CSig.T_VOID))
+
+            // RecordBatch builder + accessors
+            this._batch_builder_new = L.symbol("ar_batch_builder_new",
+                new CSig([CSig.T_PTR], CSig.T_PTR))
+            this._batch_builder_add_array = L.symbol("ar_batch_builder_add_array",
+                new CSig([CSig.T_PTR, CSig.T_PTR], CSig.T_INT))
+            this._batch_builder_finish = L.symbol("ar_batch_builder_finish",
+                new CSig([CSig.T_PTR], CSig.T_PTR))
+            this._free_batch_builder = L.symbol("ar_free_batch_builder",
+                new CSig([CSig.T_PTR], CSig.T_VOID))
+            this._batch_num_rows = L.symbol("ar_batch_num_rows", new CSig([CSig.T_PTR], CSig.T_INT))
+            this._batch_num_columns = L.symbol("ar_batch_num_columns",
+                new CSig([CSig.T_PTR], CSig.T_INT))
+            this._batch_schema = L.symbol("ar_batch_schema", new CSig([CSig.T_PTR], CSig.T_PTR))
+            this._batch_column = L.symbol("ar_batch_column",
+                new CSig([CSig.T_PTR, CSig.T_INT], CSig.T_PTR))
+            this._free_batch = L.symbol("ar_free_batch", new CSig([CSig.T_PTR], CSig.T_VOID))
+
+            // Table builder + accessors
+            this._table_builder_new = L.symbol("ar_table_builder_new",
+                new CSig([CSig.T_PTR], CSig.T_PTR))
+            this._table_builder_add_batch = L.symbol("ar_table_builder_add_batch",
+                new CSig([CSig.T_PTR, CSig.T_PTR], CSig.T_INT))
+            this._table_builder_finish = L.symbol("ar_table_builder_finish",
+                new CSig([CSig.T_PTR], CSig.T_PTR))
+            this._free_table_builder = L.symbol("ar_free_table_builder",
+                new CSig([CSig.T_PTR], CSig.T_VOID))
+            this._table_num_rows = L.symbol("ar_table_num_rows", new CSig([CSig.T_PTR], CSig.T_INT))
+            this._table_num_columns = L.symbol("ar_table_num_columns",
+                new CSig([CSig.T_PTR], CSig.T_INT))
+            this._table_num_batches = L.symbol("ar_table_num_batches",
+                new CSig([CSig.T_PTR], CSig.T_INT))
+            this._table_schema = L.symbol("ar_table_schema", new CSig([CSig.T_PTR], CSig.T_PTR))
+            this._table_batch = L.symbol("ar_table_batch",
+                new CSig([CSig.T_PTR, CSig.T_INT], CSig.T_PTR))
+            this._free_table = L.symbol("ar_free_table", new CSig([CSig.T_PTR], CSig.T_VOID))
+
+            // CDI
+            this._array_export = L.symbol("ar_array_export",
+                new CSig([CSig.T_PTR, CSig.T_PTR, CSig.T_PTR], CSig.T_INT))
+            this._array_import = L.symbol("ar_array_import",
+                new CSig([CSig.T_PTR, CSig.T_PTR], CSig.T_PTR))
+
+            // Decimal128
+            this._builder_append_decimal = L.symbol("ar_builder_append_decimal",
+                new CSig([CSig.T_PTR, CSig.T_CSTRING], CSig.T_INT))
+            this._array_get_decimal = L.symbol("ar_array_get_decimal",
+                new CSig([CSig.T_PTR, CSig.T_INT], CSig.T_PTR))
+
+            // FixedSizeBinary / Binary append from i64-stride buffer
+            this._builder_append_bytes_from_i64 = L.symbol("ar_builder_append_bytes_from_i64",
+                new CSig([CSig.T_PTR, CSig.T_PTR, CSig.T_INT], CSig.T_INT))
+
+            // Hex-string transport (AOT-safe; avoids the typed-[]int → i64
+                // buffer pipeline which mis-compiles under AOT).
+            this._builder_append_bytes_hex = L.symbol("ar_builder_append_bytes_hex",
+                new CSig([CSig.T_PTR, CSig.T_CSTRING], CSig.T_INT))
+
+            // Hex-based byte reader
+            this._array_get_bytes_hex = L.symbol("ar_array_get_bytes_hex",
+                new CSig([CSig.T_PTR, CSig.T_INT], CSig.T_PTR))
+
+            // IPC / Feather
+            this._table_write_ipc = L.symbol("ar_table_write_ipc",
+                new CSig([CSig.T_PTR, CSig.T_CSTRING], CSig.T_INT))
+            this._table_write_ipc_compressed = L.symbol("ar_table_write_ipc_compressed",
+                new CSig([CSig.T_PTR, CSig.T_CSTRING, CSig.T_CSTRING], CSig.T_INT))
+            this._table_read_ipc = L.symbol("ar_table_read_ipc",
+                new CSig([CSig.T_CSTRING], CSig.T_PTR))
+
+            // Parquet (Phase A5)
+            this._table_write_parquet = L.symbol("ar_table_write_parquet",
+                new CSig([CSig.T_PTR, CSig.T_CSTRING, CSig.T_CSTRING], CSig.T_INT))
+            this._table_read_parquet = L.symbol("ar_table_read_parquet",
+                new CSig([CSig.T_CSTRING], CSig.T_PTR))
+            this._table_read_parquet_limited = L.symbol("ar_table_read_parquet_limited",
+                new CSig([CSig.T_CSTRING, CSig.T_INT], CSig.T_PTR))
+            this._parquet_metadata = L.symbol("ar_parquet_metadata",
+                new CSig([CSig.T_CSTRING], CSig.T_PTR))
+
+            // Flight RPC (Phase A5)
+            this._flight_server_start = L.symbol("ar_flight_server_start",
+                new CSig([CSig.T_CSTRING], CSig.T_PTR))
+            this._flight_server_addr = L.symbol("ar_flight_server_addr",
+                new CSig([CSig.T_PTR], CSig.T_PTR))
+            this._flight_server_put = L.symbol("ar_flight_server_put",
+                new CSig([CSig.T_PTR, CSig.T_CSTRING, CSig.T_PTR], CSig.T_INT))
+            this._flight_server_remove = L.symbol("ar_flight_server_remove",
+                new CSig([CSig.T_PTR, CSig.T_CSTRING], CSig.T_INT))
+            this._flight_server_stop = L.symbol("ar_flight_server_stop",
+                new CSig([CSig.T_PTR], CSig.T_VOID))
+            this._flight_client_connect = L.symbol("ar_flight_client_connect",
+                new CSig([CSig.T_CSTRING], CSig.T_PTR))
+            this._flight_client_do_get = L.symbol("ar_flight_client_do_get",
+                new CSig([CSig.T_PTR, CSig.T_CSTRING], CSig.T_PTR))
+            this._flight_client_do_put = L.symbol("ar_flight_client_do_put",
+                new CSig([CSig.T_PTR, CSig.T_CSTRING, CSig.T_PTR], CSig.T_INT))
+            this._flight_client_list_flights = L.symbol("ar_flight_client_list_flights",
+                new CSig([CSig.T_PTR], CSig.T_PTR))
+            this._flight_client_close = L.symbol("ar_flight_client_close",
+                new CSig([CSig.T_PTR], CSig.T_VOID))
+
+            // Compute kernels (Phase A3)
+            const sigAA: CSig = new CSig([CSig.T_PTR, CSig.T_PTR], CSig.T_PTR)
+            const sigA: CSig = new CSig([CSig.T_PTR], CSig.T_PTR)
+            this._compute_filter = L.symbol("ar_compute_filter", sigAA)
+            this._compute_filter_batch = L.symbol("ar_compute_filter_batch", sigAA)
+            this._compute_take = L.symbol("ar_compute_take", sigAA)
+            this._compute_take_batch = L.symbol("ar_compute_take_batch", sigAA)
+            this._compute_cast = L.symbol("ar_compute_cast",
+                new CSig([CSig.T_PTR, CSig.T_CSTRING], CSig.T_PTR))
+            this._compute_sort = L.symbol("ar_compute_sort",
+                new CSig([CSig.T_PTR, CSig.T_INT, CSig.T_INT], CSig.T_PTR))
+            this._compute_sort_indices = L.symbol("ar_compute_sort_indices",
+                new CSig([CSig.T_PTR, CSig.T_INT, CSig.T_INT], CSig.T_PTR))
+            this._compute_sort_batch = L.symbol("ar_compute_sort_batch",
+                new CSig([CSig.T_PTR, CSig.T_INT, CSig.T_INT, CSig.T_INT], CSig.T_PTR))
+            this._compute_eq = L.symbol("ar_compute_eq", sigAA)
+            this._compute_neq = L.symbol("ar_compute_neq", sigAA)
+            this._compute_lt = L.symbol("ar_compute_lt", sigAA)
+            this._compute_lte = L.symbol("ar_compute_lte", sigAA)
+            this._compute_gt = L.symbol("ar_compute_gt", sigAA)
+            this._compute_gte = L.symbol("ar_compute_gte", sigAA)
+            this._compute_add = L.symbol("ar_compute_add", sigAA)
+            this._compute_sub = L.symbol("ar_compute_sub", sigAA)
+            this._compute_mul = L.symbol("ar_compute_mul", sigAA)
+            this._compute_div = L.symbol("ar_compute_div", sigAA)
+            this._compute_and = L.symbol("ar_compute_and", sigAA)
+            this._compute_or = L.symbol("ar_compute_or", sigAA)
+            this._compute_not = L.symbol("ar_compute_not", sigA)
+            this._compute_str_length = L.symbol("ar_compute_str_length", sigA)
+            this._compute_str_contains = L.symbol("ar_compute_str_contains",
+                new CSig([CSig.T_PTR, CSig.T_CSTRING], CSig.T_PTR))
+            this._compute_str_starts_with = L.symbol("ar_compute_str_starts_with",
+                new CSig([CSig.T_PTR, CSig.T_CSTRING], CSig.T_PTR))
+            this._compute_str_ends_with = L.symbol("ar_compute_str_ends_with",
+                new CSig([CSig.T_PTR, CSig.T_CSTRING], CSig.T_PTR))
+            this._compute_str_lower = L.symbol("ar_compute_str_lower", sigA)
+            this._compute_str_upper = L.symbol("ar_compute_str_upper", sigA)
+            this._compute_agg = L.symbol("ar_compute_agg",
+                new CSig([CSig.T_PTR, CSig.T_INT], CSig.T_PTR))
+            this._compute_agg_f64 = L.symbol("ar_compute_agg_f64",
+                new CSig([CSig.T_PTR, CSig.T_INT, CSig.T_PTR], CSig.T_INT))
+            this._compute_agg_i64 = L.symbol("ar_compute_agg_i64",
+                new CSig([CSig.T_PTR, CSig.T_INT, CSig.T_PTR], CSig.T_INT))
+            this._compute_group_by = L.symbol("ar_compute_group_by",
+                new CSig([CSig.T_PTR, CSig.T_INT, CSig.T_INT, CSig.T_INT], CSig.T_PTR))
+            this._compute_hash_join = L.symbol("ar_compute_hash_join",
+                new CSig([CSig.T_PTR, CSig.T_PTR, CSig.T_INT, CSig.T_INT, CSig.T_INT], CSig.T_PTR))
+
+            // A4: nested constructors / accessors
+            this._array_list_new = L.symbol("ar_array_list_new",
+                new CSig([CSig.T_PTR, CSig.T_PTR, CSig.T_INT, CSig.T_INT], CSig.T_PTR))
+            this._array_fixed_size_list_new = L.symbol("ar_array_fixed_size_list_new",
+                new CSig([CSig.T_PTR, CSig.T_INT], CSig.T_PTR))
+            this._array_list_child = L.symbol("ar_array_list_child", sigA)
+            this._array_list_value_len = L.symbol("ar_array_list_value_len",
+                new CSig([CSig.T_PTR, CSig.T_INT], CSig.T_INT))
+            this._struct_builder_new = L.symbol("ar_struct_builder_new",
+                new CSig([], CSig.T_PTR))
+            this._struct_builder_add_field = L.symbol("ar_struct_builder_add_field",
+                new CSig([CSig.T_PTR, CSig.T_CSTRING, CSig.T_PTR], CSig.T_INT))
+            this._struct_builder_finish = L.symbol("ar_struct_builder_finish", sigA)
+            this._struct_builder_free = L.symbol("ar_struct_builder_free",
+                new CSig([CSig.T_PTR], CSig.T_VOID))
+            this._array_struct_n_fields = L.symbol("ar_array_struct_n_fields",
+                new CSig([CSig.T_PTR], CSig.T_INT))
+            this._array_struct_field_name = L.symbol("ar_array_struct_field_name",
+                new CSig([CSig.T_PTR, CSig.T_INT], CSig.T_PTR))
+            this._array_struct_field = L.symbol("ar_array_struct_field",
+                new CSig([CSig.T_PTR, CSig.T_INT], CSig.T_PTR))
+            this._array_struct_field_by_name = L.symbol("ar_array_struct_field_by_name",
+                new CSig([CSig.T_PTR, CSig.T_CSTRING], CSig.T_PTR))
+            this._array_dictionary_new = L.symbol("ar_array_dictionary_new",
+                new CSig([CSig.T_PTR, CSig.T_PTR], CSig.T_PTR))
+            this._array_dictionary_indices = L.symbol("ar_array_dictionary_indices", sigA)
+            this._array_dictionary_values = L.symbol("ar_array_dictionary_values", sigA)
+
+            // A4.2: Map + Union FFI (v1.1.0)
+            this._array_map_new = L.symbol("ar_array_map_new",
+                new CSig([CSig.T_PTR, CSig.T_PTR, CSig.T_PTR, CSig.T_INT, CSig.T_INT], CSig.T_PTR))
+            this._array_map_keys = L.symbol("ar_array_map_keys", sigA)
+            this._array_map_values = L.symbol("ar_array_map_values", sigA)
+            this._array_map_value_len = L.symbol("ar_array_map_value_len",
+                new CSig([CSig.T_PTR, CSig.T_INT], CSig.T_INT))
+            this._union_builder_new = L.symbol("ar_union_builder_new",
+                new CSig([], CSig.T_PTR))
+            this._union_builder_add_field = L.symbol("ar_union_builder_add_field",
+                new CSig([CSig.T_PTR, CSig.T_CSTRING, CSig.T_PTR], CSig.T_INT))
+            this._union_builder_finish_sparse = L.symbol("ar_union_builder_finish_sparse",
+                new CSig([CSig.T_PTR, CSig.T_PTR, CSig.T_INT], CSig.T_PTR))
+            this._union_builder_free = L.symbol("ar_union_builder_free",
+                new CSig([CSig.T_PTR], CSig.T_VOID))
+            this._array_union_n_fields = L.symbol("ar_array_union_n_fields",
+                new CSig([CSig.T_PTR], CSig.T_INT))
+            this._array_union_field_name = L.symbol("ar_array_union_field_name",
+                new CSig([CSig.T_PTR, CSig.T_INT], CSig.T_PTR))
+            this._array_union_field = L.symbol("ar_array_union_field",
+                new CSig([CSig.T_PTR, CSig.T_INT], CSig.T_PTR))
+            this._array_union_type_id_at = L.symbol("ar_array_union_type_id_at",
+                new CSig([CSig.T_PTR, CSig.T_INT], CSig.T_INT))
+
+            // Misc
+            this._free_string = L.symbol("ar_free_string", new CSig([CSig.T_PTR], CSig.T_VOID))
+            this._version_fn = L.symbol("ar_version", new CSig([], CSig.T_PTR))
+        }
+
+        // ── Factory methods ──────────────────────────────────────────
+
+        /*
+         Create a new Field with the given name, CDI type code, and
+         nullability. `metadataKv` is a "key=value,key=value" string
+         (empty string = no metadata).
+         */
+        public field(name: string, typeCode: string, nullable: bool, metadataKv: string): Field {
+            const fl: int = nullable ? 1 : 0
+            const h: any = this._field_new.call([name, typeCode, fl, metadataKv])
+            const ptr: CPtr = new CPtr(h, false, -1)
+            if (ptr.isNull()) {
+                throw new Error("chuks_arrow: ar_field_new failed (typeCode=" + typeCode + ")")
+            }
+            return new Field(ptr, this)
+        }
+
+        /*
+         Create a Schema from an array of Fields. The shim deep-copies the
+         Field metadata, so the caller retains ownership of the originals
+         and is responsible for closing each one.
+         */
+        public schema(fields: []Field, metadataKv: string): Schema {
+            const sb: any = this._schema_builder_new.call([])
+            const sbPtr: CPtr = new CPtr(sb, false, -1)
+            if (sbPtr.isNull()) {
+                throw new Error("chuks_arrow: ar_schema_builder_new failed")
+            }
+            var i: int = 0
+            while (i < fields.length) {
+                const rc: int = this._schema_builder_add_field.call([sb, fields[i]._ptr.handle()])
+                if (rc != 0) {
+                    this._free_schema_builder.call([sb])
+                    throw new Error("chuks_arrow: ar_schema_builder_add_field failed at i=" + string(i))
+                }
+                i = i + 1
+            }
+            const h: any = this._schema_builder_finish.call([sb, metadataKv])
+            const ptr: CPtr = new CPtr(h, false, -1)
+            if (ptr.isNull()) {
+                throw new Error("chuks_arrow: ar_schema_builder_finish failed")
+            }
+            return new Schema(ptr, this)
+        }
+
+        /*
+         Create a typed builder for `typeCode` with an initial capacity hint
+         (0 picks an implementation default).
+         */
+        public builder(typeCode: string, capacity: int): Builder {
+            const h: any = this._builder_new.call([typeCode, capacity])
+            const ptr: CPtr = new CPtr(h, false, -1)
+            if (ptr.isNull()) {
+                throw new Error("chuks_arrow: ar_builder_new failed (typeCode=" + typeCode + ")")
+            }
+            return new Builder(ptr, this, typeCode)
+        }
+
+        /*
+         Allocate an all-null Array of the NullType (no values, just nulls).
+         */
+        public nullArray(len: int): Array {
+            const h: any = this._array_null.call([len])
+            const ptr: CPtr = new CPtr(h, false, -1)
+            if (ptr.isNull()) {
+                throw new Error("chuks_arrow: ar_array_null failed")
+            }
+            return new Array(ptr, this)
+        }
+
+        /*
+         Build a RecordBatch from a schema and ordered list of arrays.
+         All arrays must have the same length and types matching the schema.
+         Caller retains ownership of `schema` and each Array — close them
+         separately.
+         */
+        public batch(schema: Schema, arrays: []Array): RecordBatch {
+            const bb: any = this._batch_builder_new.call([schema._ptr.handle()])
+            const bbPtr: CPtr = new CPtr(bb, false, -1)
+            if (bbPtr.isNull()) {
+                throw new Error("chuks_arrow: ar_batch_builder_new failed")
+            }
+            var i: int = 0
+            while (i < arrays.length) {
+                const rc: int = this._batch_builder_add_array.call([bb, arrays[i]._ptr.handle()])
+                if (rc != 0) {
+                    this._free_batch_builder.call([bb])
+                    throw new Error("chuks_arrow: ar_batch_builder_add_array failed at i=" + string(i))
+                }
+                i = i + 1
+            }
+            const h: any = this._batch_builder_finish.call([bb])
+            const ptr: CPtr = new CPtr(h, false, -1)
+            if (ptr.isNull()) {
+                throw new Error("chuks_arrow: ar_batch_builder_finish failed (schema/array mismatch?)")
+            }
+            return new RecordBatch(ptr, this)
+        }
+
+        /*
+         Build a Table from a schema and ordered list of RecordBatches.
+         All batches must have a schema equal to `schema`. Caller retains
+         ownership of inputs.
+         */
+        public table(schema: Schema, batches: []RecordBatch): Table {
+            const tb: any = this._table_builder_new.call([schema._ptr.handle()])
+            const tbPtr: CPtr = new CPtr(tb, false, -1)
+            if (tbPtr.isNull()) {
+                throw new Error("chuks_arrow: ar_table_builder_new failed")
+            }
+            var i: int = 0
+            while (i < batches.length) {
+                const rc: int = this._table_builder_add_batch.call([tb, batches[i]._ptr.handle()])
+                if (rc != 0) {
+                    this._free_table_builder.call([tb])
+                    throw new Error("chuks_arrow: ar_table_builder_add_batch failed at i=" + string(i) + " (rc=" + string(rc) + ")")
+                }
+                i = i + 1
+            }
+            const h: any = this._table_builder_finish.call([tb])
+            const ptr: CPtr = new CPtr(h, false, -1)
+            if (ptr.isNull()) {
+                throw new Error("chuks_arrow: ar_table_builder_finish failed")
+            }
+            return new Table(ptr, this)
+        }
+
+        // ── CDI ──────────────────────────────────────────────────────
+
+        /*
+         Export `array` through the Arrow C Data Interface. The shim
+         populates the caller-allocated ArrowSchema (72 bytes) and
+         ArrowArray (80 bytes) structs in-place. After export, the
+         ArrowSchema/ArrowArray pair OWN the underlying buffers — the
+         original `array` handle remains valid but the data is shared
+         via Arc; either side may be freed independently.
+         
+         Allocate via `ArrowSchema.alloc()` / `ArrowArray.alloc()` from
+         std/chuksArrow.
+         */
+        public exportArray(array: Array, outSchema: ArrowSchema, outArray: ArrowArray): void {
+            const rc: int = this._array_export.call([
+                array.handle(),
+                outSchema.ptr(),
+                outArray.ptr(),
+            ])
+            if (rc != 0) {
+                throw new Error("chuks_arrow: ar_array_export failed (rc=" + string(rc) + ")")
+            }
+        }
+
+        /*
+         Import a foreign-produced ArrowSchema/ArrowArray pair as a chuks_arrow
+         Array. After import, the foreign release callbacks are owned by the
+         returned Array — closing the Array invokes them. The input structs
+         are zeroed (their release pointers nulled) so the caller's own
+         release path becomes a no-op.
+         */
+        public importArray(schema: ArrowSchema, array: ArrowArray): Array {
+            const h: any = this._array_import.call([schema.ptr().handle(), array.ptr().handle()])
+            const ptr: CPtr = new CPtr(h, false, -1)
+            if (ptr.isNull()) {
+                throw new Error("chuks_arrow: ar_array_import failed (CDI parse error)")
+            }
+            return new Array(ptr, this)
+        }
+
+        /*
+         Returns the shim's version string (e.g. "chuks_arrow_shim 0.1.0 (arrow-rs 53)").
+         */
+        public version(): string {
+            return this.__readAndFreeStr(this._version_fn.call([]))
+        }
+
+        // ── IPC / Feather ────────────────────────────────────────────
+        //
+        // Serialize a Table to a single Arrow IPC File (Feather V2 format).
+        // The on-disk format is identical for both APIs — `writeFeather`
+        // and `readFeather` are aliases that exist for naming clarity.
+
+        /*
+         Write `table` to `path` as an Arrow IPC File. The Table's schema
+         and every batch in declaration order are emitted; readers will
+         reconstruct the same schema and batch boundaries.
+         
+         `compression` controls per-batch buffer compression:
+         ""      / "none" — uncompressed (default, fastest)
+         "lz4"           — LZ4_FRAME, fast and widely supported
+         "zstd"          — ZSTD, smaller files, slower writes
+         
+         Compressed files remain valid Arrow IPC and are read transparently
+         by `readIpc` (and by pyarrow / polars / duckdb).
+         */
+        public writeIpc(path: string, table: Table, compression: string = ""): void {
+            var rc: int = 0
+            if (compression == "" || compression == "none") {
+                rc = this._table_write_ipc.call([table.handle().handle(), path])
+            } else {
+                rc = this._table_write_ipc_compressed.call(
+                    [table.handle().handle(), path, compression])
+            }
+            if (rc != 0) {
+                throw new Error("chuks_arrow: writeIpc failed (path=" + path +
+                        ", compression=" + compression + ", rc=" + string(rc) + ")")
+            }
+        }
+
+        /*
+         Read an Arrow IPC File from `path` and return the materialized
+         Table. The returned Table owns its handle — call `.close()` when
+         done.
+         */
+        public readIpc(path: string): Table {
+            const h: any = this._table_read_ipc.call([path])
+            const ptr: CPtr = new CPtr(h, false, -1)
+            if (ptr.isNull()) {
+                throw new Error("chuks_arrow: readIpc failed (path=" + path + ")")
+            }
+            return new Table(ptr, this)
+        }
+
+        /*
+         Alias of `writeIpc` — Feather V2 IS the Arrow IPC file format.
+         */
+        public writeFeather(path: string, table: Table, compression: string = ""): void {
+            this.writeIpc(path, table, compression)
+        }
+
+        /*
+         Alias of `readIpc` — Feather V2 IS the Arrow IPC file format.
+         */
+        public readFeather(path: string): Table {
+            return this.readIpc(path)
+        }
+
+        // ── Parquet (Phase A5) ───────────────────────────────────────
+        //
+        // Apache Parquet columnar file format. Files written here are
+        // readable by any pyarrow / polars / duckdb / spark client and
+        // vice versa.
+
+        /*
+         Write `table` to `path` as a Parquet file. `compression` is one
+         of "" / "none" / "snappy" (recommended default) / "gzip" / "lz4" /
+         "lz4_raw" / "zstd" / "brotli".
+         */
+        public writeParquet(path: string, table: Table, compression: string = "snappy"): void {
+            const rc: int = this._table_write_parquet.call(
+                [table.handle().handle(), path, compression])
+            if (rc != 0) {
+                throw new Error("chuks_arrow: writeParquet failed (path=" + path +
+                        ", compression=" + compression + ", rc=" + string(rc) + ")")
+            }
+        }
+
+        /*
+         Read a Parquet file from `path` and materialize it as a Table.
+         The returned Table owns its handle — call `.close()` when done.
+         */
+        public readParquet(path: string): Table {
+            const h: any = this._table_read_parquet.call([path])
+            const ptr: CPtr = new CPtr(h, false, -1)
+            if (ptr.isNull()) {
+                throw new Error("chuks_arrow: readParquet failed (path=" + path + ")")
+            }
+            return new Table(ptr, this)
+        }
+
+        /*
+         Read at most `maxRowGroups` row groups from a Parquet file. Pass
+         -1 to read everything (equivalent to `readParquet`). Useful for
+         cheap previews of very large files.
+         */
+        public readParquetLimited(path: string, maxRowGroups: int): Table {
+            const h: any = this._table_read_parquet_limited.call([path, maxRowGroups])
+            const ptr: CPtr = new CPtr(h, false, -1)
+            if (ptr.isNull()) {
+                throw new Error("chuks_arrow: readParquetLimited failed (path=" + path + ")")
+            }
+            return new Table(ptr, this)
+        }
+
+        /*
+         Read the Parquet file footer without decoding any data. Returns
+         a JSON-shaped string with keys: num_rows, num_row_groups,
+         num_columns, version, created_by, schema.
+         */
+        public parquetMetadata(path: string): string {
+            const sp: any = this._parquet_metadata.call([path])
+            const ptr: CPtr = new CPtr(sp, false, -1)
+            if (ptr.isNull()) {
+                throw new Error("chuks_arrow: parquetMetadata failed (path=" + path + ")")
+            }
+            return this.__readAndFreeStr(sp)
+        }
+
+        // ── Flight RPC (Phase A5) ────────────────────────────────────
+        //
+        // Apache Arrow Flight — gRPC-based protocol for moving Arrow
+        // streams across a network. Server side keeps a small in-memory
+        // store of `ticket -> Table` and serves `DoGet` / `DoPut` /
+        // `ListFlights`. Client side connects, uploads, downloads.
+        //
+        // Typical usage:
+        //   const srv = ar.flightServerStart("127.0.0.1:50051")
+        //   ar.flightServerPut(srv, "trades", tradesTable)
+        //   const cli = ar.flightClientConnect("http://127.0.0.1:50051")
+        //   const t = ar.flightClientDoGet(cli, "trades")
+        //   ar.flightClientClose(cli)
+        //   ar.flightServerStop(srv)
+
+        /*
+         Bind a Flight server to `addr` (e.g. "127.0.0.1:50051" or
+         "0.0.0.0:0" for an OS-assigned port). Returns an opaque handle.
+         Stop it via `flightServerStop(handle)`.
+         */
+        public flightServerStart(addr: string): CPtr {
+            const h: any = this._flight_server_start.call([addr])
+            const ptr: CPtr = new CPtr(h, false, -1)
+            if (ptr.isNull()) {
+                throw new Error("chuks_arrow: flightServerStart failed (addr=" + addr + ")")
+            }
+            return ptr
+        }
+
+        /*
+         Get the bound `host:port` of a running server (after start). The
+         port may differ from what you requested if you passed 0.
+         */
+        public flightServerAddr(server: CPtr): string {
+            const sp: any = this._flight_server_addr.call([server.handle()])
+            const ptr: CPtr = new CPtr(sp, false, -1)
+            if (ptr.isNull()) {
+                throw new Error("chuks_arrow: flightServerAddr failed")
+            }
+            return this.__readAndFreeStr(sp)
+        }
+
+        /*
+         Register `table` against `ticket` on the server's in-memory store.
+         A ticket is just a UTF-8 name; subsequent client `DoGet` calls
+         using the same name will receive the table.
+         */
+        public flightServerPut(server: CPtr, ticket: string, table: Table): void {
+            const rc: int = this._flight_server_put.call(
+                [server.handle(), ticket, table.handle().handle()])
+            if (rc != 0) {
+                throw new Error("chuks_arrow: flightServerPut failed (ticket=" + ticket +
+                        ", rc=" + string(rc) + ")")
+            }
+        }
+
+        /*
+         Remove a ticket from the server's store.
+         */
+        public flightServerRemove(server: CPtr, ticket: string): void {
+            const rc: int = this._flight_server_remove.call([server.handle(), ticket])
+            if (rc != 0) {
+                throw new Error("chuks_arrow: flightServerRemove failed (rc=" + string(rc) + ")")
+            }
+        }
+
+        /*
+         Stop the server and release its handle. Idempotent; the handle
+         becomes invalid after this call.
+         */
+        public flightServerStop(server: CPtr): void {
+            this._flight_server_stop.call([server.handle()])
+        }
+
+        /*
+         Open a Flight client connection to `addr` (e.g.
+         "http://127.0.0.1:50051"). The returned handle must be released
+         with `flightClientClose`.
+         */
+        public flightClientConnect(addr: string): CPtr {
+            const h: any = this._flight_client_connect.call([addr])
+            const ptr: CPtr = new CPtr(h, false, -1)
+            if (ptr.isNull()) {
+                throw new Error("chuks_arrow: flightClientConnect failed (addr=" + addr + ")")
+            }
+            return ptr
+        }
+
+        /*
+         Pull a Table from the server by ticket name. The returned Table
+         owns its handle — call `.close()` when done.
+         */
+        public flightClientDoGet(client: CPtr, ticket: string): Table {
+            const h: any = this._flight_client_do_get.call([client.handle(), ticket])
+            const ptr: CPtr = new CPtr(h, false, -1)
+            if (ptr.isNull()) {
+                throw new Error("chuks_arrow: flightClientDoGet failed (ticket=" + ticket + ")")
+            }
+            return new Table(ptr, this)
+        }
+
+        /*
+         Push `table` to the server under ticket name `ticket`.
+         */
+        public flightClientDoPut(client: CPtr, ticket: string, table: Table): void {
+            const rc: int = this._flight_client_do_put.call(
+                [client.handle(), ticket, table.handle().handle()])
+            if (rc != 0) {
+                throw new Error("chuks_arrow: flightClientDoPut failed (ticket=" + ticket +
+                        ", rc=" + string(rc) + ")")
+            }
+        }
+
+        /*
+         List the tickets currently held by the server. Returns a JSON
+         string of `[{"ticket":"...","rows":N}, ...]`.
+         */
+        public flightClientListFlights(client: CPtr): string {
+            const sp: any = this._flight_client_list_flights.call([client.handle()])
+            const ptr: CPtr = new CPtr(sp, false, -1)
+            if (ptr.isNull()) {
+                throw new Error("chuks_arrow: flightClientListFlights failed")
+            }
+            return this.__readAndFreeStr(sp)
+        }
+
+        /*
+         Release a client handle (drops the underlying gRPC channel).
+         */
+        public flightClientClose(client: CPtr): void {
+            this._flight_client_close.call([client.handle()])
+        }
+
+        // ── Compute kernels (Phase A3) ───────────────────────────────
+
+        /*
+         Filter an Array by a Boolean mask Array of the same length.
+         Returns a new Array (caller must close).
+         */
+        public filter(a: Array, mask: Array): Array {
+            const h: any = this._compute_filter.call([a.handle().handle(), mask.handle().handle()])
+            return this.__wrapArray(h, "filter")
+        }
+
+        /*
+         Filter a RecordBatch by a Boolean mask Array of the same length.
+         */
+        public filterBatch(b: RecordBatch, mask: Array): RecordBatch {
+            const h: any = this._compute_filter_batch.call(
+                [b.handle().handle(), mask.handle().handle()])
+            return this.__wrapBatch(h, "filterBatch")
+        }
+
+        /*
+         Take rows from an Array by an integer index Array (Int32/Int64/UInt32/UInt64).
+         */
+        public take(a: Array, indices: Array): Array {
+            const h: any = this._compute_take.call([a.handle().handle(), indices.handle().handle()])
+            return this.__wrapArray(h, "take")
+        }
+
+        /*
+         Take rows from a RecordBatch by an integer index Array.
+         */
+        public takeBatch(b: RecordBatch, indices: Array): RecordBatch {
+            const h: any = this._compute_take_batch.call(
+                [b.handle().handle(), indices.handle().handle()])
+            return this.__wrapBatch(h, "takeBatch")
+        }
+
+        /*
+         Cast an Array to a different DataType.
+         */
+        public cast(a: Array, toType: string): Array {
+            const h: any = this._compute_cast.call([a.handle().handle(), toType])
+            return this.__wrapArray(h, "cast")
+        }
+
+        /*
+         Sort an Array. Returns a new sorted Array.
+         */
+        public sort(a: Array, descending: bool = false, nullsFirst: bool = false): Array {
+            const d: int = descending ? 1 : 0
+            const nf: int = nullsFirst ? 1 : 0
+            const h: any = this._compute_sort.call([a.handle().handle(), d, nf])
+            return this.__wrapArray(h, "sort")
+        }
+
+        /*
+         Return the UInt32 indices that would sort the Array.
+         */
+        public sortIndices(a: Array, descending: bool = false, nullsFirst: bool = false): Array {
+            const d: int = descending ? 1 : 0
+            const nf: int = nullsFirst ? 1 : 0
+            const h: any = this._compute_sort_indices.call([a.handle().handle(), d, nf])
+            return this.__wrapArray(h, "sortIndices")
+        }
+
+        /*
+         Sort a RecordBatch by a single key column.
+         */
+        public sortBatch(b: RecordBatch, colIdx: int,
+            descending: bool = false, nullsFirst: bool = false): RecordBatch {
+                const d: int = descending ? 1 : 0
+                const nf: int = nullsFirst ? 1 : 0
+                const h: any = this._compute_sort_batch.call([b.handle().handle(), colIdx, d, nf])
+                return this.__wrapBatch(h, "sortBatch")
+            }
+
+            // ── Comparison ───────────────────────────────────────────────
+
+            public eq(a: Array, b: Array): Array {
+                return this.__wrapArray(this._compute_eq.call([a.handle().handle(), b.handle().handle()]), "eq")
+            }
+            public neq(a: Array, b: Array): Array {
+                return this.__wrapArray(this._compute_neq.call([a.handle().handle(), b.handle().handle()]), "neq")
+            }
+            public lt(a: Array, b: Array): Array {
+                return this.__wrapArray(this._compute_lt.call([a.handle().handle(), b.handle().handle()]), "lt")
+            }
+            public lte(a: Array, b: Array): Array {
+                return this.__wrapArray(this._compute_lte.call([a.handle().handle(), b.handle().handle()]), "lte")
+            }
+            public gt(a: Array, b: Array): Array {
+                return this.__wrapArray(this._compute_gt.call([a.handle().handle(), b.handle().handle()]), "gt")
+            }
+            public gte(a: Array, b: Array): Array {
+                return this.__wrapArray(this._compute_gte.call([a.handle().handle(), b.handle().handle()]), "gte")
+            }
+
+            // ── Arithmetic ───────────────────────────────────────────────
+
+            public add(a: Array, b: Array): Array {
+                return this.__wrapArray(this._compute_add.call([a.handle().handle(), b.handle().handle()]), "add")
+            }
+            public sub(a: Array, b: Array): Array {
+                return this.__wrapArray(this._compute_sub.call([a.handle().handle(), b.handle().handle()]), "sub")
+            }
+            public mul(a: Array, b: Array): Array {
+                return this.__wrapArray(this._compute_mul.call([a.handle().handle(), b.handle().handle()]), "mul")
+            }
+            public div(a: Array, b: Array): Array {
+                return this.__wrapArray(this._compute_div.call([a.handle().handle(), b.handle().handle()]), "div")
+            }
+
+            // ── Boolean combinators ──────────────────────────────────────
+
+            public and_(a: Array, b: Array): Array {
+                return this.__wrapArray(this._compute_and.call([a.handle().handle(), b.handle().handle()]), "and")
+            }
+            public or_(a: Array, b: Array): Array {
+                return this.__wrapArray(this._compute_or.call([a.handle().handle(), b.handle().handle()]), "or")
+            }
+            public not_(a: Array): Array {
+                return this.__wrapArray(this._compute_not.call([a.handle().handle()]), "not")
+            }
+
+            // ── String kernels (UTF8) ────────────────────────────────────
+
+            public strLength(a: Array): Array {
+                return this.__wrapArray(this._compute_str_length.call([a.handle().handle()]), "strLength")
+            }
+            public strContains(a: Array, needle: string): Array {
+                return this.__wrapArray(
+                    this._compute_str_contains.call([a.handle().handle(), needle]), "strContains")
+            }
+            public strStartsWith(a: Array, prefix: string): Array {
+                return this.__wrapArray(
+                    this._compute_str_starts_with.call([a.handle().handle(), prefix]), "strStartsWith")
+            }
+            public strEndsWith(a: Array, suffix: string): Array {
+                return this.__wrapArray(
+                    this._compute_str_ends_with.call([a.handle().handle(), suffix]), "strEndsWith")
+            }
+            public strLower(a: Array): Array {
+                return this.__wrapArray(this._compute_str_lower.call([a.handle().handle()]), "strLower")
+            }
+            public strUpper(a: Array): Array {
+                return this.__wrapArray(this._compute_str_upper.call([a.handle().handle()]), "strUpper")
+            }
+
+            // ── Aggregate ────────────────────────────────────────────────
+
+            /*
+             Run an aggregate kernel on an Array. `op` is one of Agg.SUM /
+             Agg.MIN / Agg.MAX / Agg.MEAN / Agg.COUNT. Returns the result as a
+             JSON-encoded string: "42" / "3.14" / "\"foo\"" / "null".
+             */
+            public agg(a: Array, op: int): string {
+                const sptr: any = this._compute_agg.call([a.handle().handle(), op])
+                return this.__readAndFreeStr(sptr)
+            }
+
+            /*
+             Convenience: agg as float (NaN if the result was "null").
+             A4.1: uses the native-scalar FFI (`ar_compute_agg_f64`) to skip
+             the string stringify/parse round-trip. Falls back to the string
+             path on unsupported types (e.g. Decimal, Utf8 min/max).
+             */
+            public aggFloat(a: Array, op: int): float {
+                const out: CPtr = c.alloc(8)
+                const rc: int = this._compute_agg_f64.call(
+                    [a.handle().handle(), op, out.handle()])
+                if (rc == 0) {
+                    const v: float = c.derefDouble(out)
+                    out.free()
+                    return v
+                }
+                if (rc == 1) {
+                    out.free()
+                    return 0.0 / 0.0
+                }
+                // rc == 2 → unsupported type/op; fall back to string path.
+                out.free()
+                const s: string = this.agg(a, op)
+                if (s == "null") { return 0.0 / 0.0 }
+                return float(s)
+            }
+
+            /*
+             Convenience: agg as int.
+             A4.1: uses the native-scalar FFI (`ar_compute_agg_i64`) — fast
+             path covers COUNT (any type) and SUM/MIN/MAX on integer arrays.
+             */
+            public aggInt(a: Array, op: int): int {
+                const out: CPtr = c.alloc(8)
+                const rc: int = this._compute_agg_i64.call(
+                    [a.handle().handle(), op, out.handle()])
+                if (rc == 0) {
+                    const v: int = c.derefInt64(out)
+                    out.free()
+                    return v
+                }
+                if (rc == 1) {
+                    out.free()
+                    return 0
+                }
+                out.free()
+                const s: string = this.agg(a, op)
+                if (s == "null") { return 0 }
+                return int(s)
+            }
+
+            public sum(a: Array): float { return this.aggFloat(a, Agg.SUM) }
+            public min(a: Array): string { return this.agg(a, Agg.MIN) }
+            public max(a: Array): string { return this.agg(a, Agg.MAX) }
+            public mean(a: Array): float { return this.aggFloat(a, Agg.MEAN) }
+            public count(a: Array): int { return this.aggInt(a, Agg.COUNT) }
+
+            // ── Group-by ─────────────────────────────────────────────────
+
+            /*
+             Group `b` by `keyCol` (Int32/Int64/Utf8) and aggregate `valueCol`
+             using `op` (Agg.*). Returns a 2-column RecordBatch
+             [key, value_<op>]. Stable order (first-seen key).
+             */
+            public groupBy(b: RecordBatch, keyCol: int, valueCol: int, op: int): RecordBatch {
+                const h: any = this._compute_group_by.call(
+                    [b.handle().handle(), keyCol, valueCol, op])
+                return this.__wrapBatch(h, "groupBy")
+            }
+
+            // ── Hash join ────────────────────────────────────────────────
+
+            /*
+             Hash join `left` to `right` on `lKey`/`rKey` columns. `kind` is one
+             of JoinKind.INNER / LEFT / RIGHT / OUTER. Resulting schema is
+             [..left columns, ..right columns except rKey]; on name collision
+             the right column is prefixed with `right_`.
+             */
+            public hashJoin(left: RecordBatch, right: RecordBatch,
+                lKey: int, rKey: int, kind: int): RecordBatch {
+                    const h: any = this._compute_hash_join.call(
+                        [left.handle().handle(), right.handle().handle(), lKey, rKey, kind])
+                    return this.__wrapBatch(h, "hashJoin")
+                }
+
+                // ── A4: Nested type constructors / accessors ────────────────
+
+                /*
+                 Build a ListArray from a `child` values array and a contiguous
+                 `offsets` buffer. For N elements there must be N + 1 offsets and
+                 offsets[N] must equal child.length(). When `large` is true a
+                 LargeListArray (64-bit offsets) is produced instead.
+                 */
+                public listArray(child: Array, offsets: []int, large: bool): Array {
+                    const n: int = offsets.length
+                    if (n < 1) {
+                        throw new Error("chuks_arrow: listArray needs >= 1 offset")
+                    }
+                    const buf: CPtr = c.alloc(n * 8)
+                    c.writeInt64Slice(buf, offsets)
+                    const largeFlag: int = large ? 1 : 0
+                    const h: any = this._array_list_new.call(
+                        [child.handle().handle(), buf.handle(), n, largeFlag])
+                    buf.free()
+                    return this.__wrapArray(h, "listArray")
+                }
+
+                /*
+                 Build a FixedSizeListArray where each value has exactly `size`
+                 children taken from `child`. `child.length() % size` must be 0.
+                 */
+                public fixedSizeListArray(child: Array, size: int): Array {
+                    const h: any = this._array_fixed_size_list_new.call(
+                        [child.handle().handle(), size])
+                    return this.__wrapArray(h, "fixedSizeListArray")
+                }
+
+                /*
+                 Return the underlying values (child) array of a List /
+                 LargeList / FixedSizeList.
+                 */
+                public listChild(a: Array): Array {
+                    const h: any = this._array_list_child.call([a.handle().handle()])
+                    return this.__wrapArray(h, "listChild")
+                }
+
+                /*
+                 Length (number of child values) of the i-th list element.
+                 */
+                public listValueLen(a: Array, i: int): int {
+                    return this._array_list_value_len.call([a.handle().handle(), i])
+                }
+
+                /*
+                 Build a StructArray from parallel `fieldNames` and `children`
+                 arrays. All children must have the same length.
+                 */
+                public structArray(fieldNames: []string, children: []Array): Array {
+                    if (fieldNames.length != children.length) {
+                        throw new Error("chuks_arrow: structArray fieldNames / children length mismatch")
+                    }
+                    if (fieldNames.length == 0) {
+                        throw new Error("chuks_arrow: structArray requires at least one field")
+                    }
+                    const sbh: any = this._struct_builder_new.call([])
+                    const sbp: CPtr = new CPtr(sbh, false, -1)
+                    if (sbp.isNull()) {
+                        throw new Error("chuks_arrow: structArray builder alloc failed")
+                    }
+                    var i: int = 0
+                    while (i < fieldNames.length) {
+                        const rc: int = this._struct_builder_add_field.call(
+                            [sbp.handle(), fieldNames[i], children[i].handle().handle()])
+                        if (rc != 0) {
+                            this._struct_builder_free.call([sbp.handle()])
+                            throw new Error("chuks_arrow: structArray add_field failed")
+                        }
+                        i++
+                    }
+                    // finish consumes the builder (Box::from_raw inside).
+                    const h: any = this._struct_builder_finish.call([sbp.handle()])
+                    return this.__wrapArray(h, "structArray")
+                }
+
+                /*
+                 Number of field columns in a StructArray.
+                 */
+                public structNumFields(a: Array): int {
+                    return this._array_struct_n_fields.call([a.handle().handle()])
+                }
+
+                /*
+                 Name of the i-th field in a StructArray.
+                 */
+                public structFieldName(a: Array, i: int): string {
+                    const sh: any = this._array_struct_field_name.call(
+                        [a.handle().handle(), i])
+                    return this.__readAndFreeStr(sh)
+                }
+
+                /*
+                 Return the i-th child column of a StructArray as a standalone
+                 Array (shares underlying buffers — zero-copy).
+                 */
+                public structField(a: Array, i: int): Array {
+                    const h: any = this._array_struct_field.call(
+                        [a.handle().handle(), i])
+                    return this.__wrapArray(h, "structField")
+                }
+
+                /*
+                 Return a struct child column by field name.
+                 */
+                public structFieldByName(a: Array, name: string): Array {
+                    const h: any = this._array_struct_field_by_name.call(
+                        [a.handle().handle(), name])
+                    return this.__wrapArray(h, "structFieldByName")
+                }
+
+                /*
+                 Build a DictionaryArray with Int32 indices and the given values
+                 array. Useful for low-cardinality string columns (categoricals).
+                 */
+                public dictionaryArray(indices: Array, values: Array): Array {
+                    const h: any = this._array_dictionary_new.call(
+                        [indices.handle().handle(), values.handle().handle()])
+                    return this.__wrapArray(h, "dictionaryArray")
+                }
+
+                /*
+                 Return the indices (key) array of a DictionaryArray.
+                 */
+                public dictionaryIndices(a: Array): Array {
+                    const h: any = this._array_dictionary_indices.call([a.handle().handle()])
+                    return this.__wrapArray(h, "dictionaryIndices")
+                }
+
+                /*
+                 Return the values (dictionary) array of a DictionaryArray.
+                 */
+                public dictionaryValues(a: Array): Array {
+                    const h: any = this._array_dictionary_values.call([a.handle().handle()])
+                    return this.__wrapArray(h, "dictionaryValues")
+                }
+
+                // ── A4.2: Map + Union (v1.1.0) ────────────────────────────
+
+                /*
+                 Build a MapArray from parallel `keys` + `values` child arrays
+                 and a contiguous `offsets` buffer (N+1 entries for N map
+                 rows). `keys.length()` must equal `values.length()` and
+                 `offsets[N]` must equal that length. Keys are stored as
+                 non-nullable; values are nullable. `keysSorted` is an
+                 advisory flag on the type — not enforced.
+                 */
+                public mapArray(keys: Array, values: Array, offsets: []int,
+                    keysSorted: bool): Array {
+                        const n: int = offsets.length
+                        if (n < 1) {
+                            throw new Error("chuks_arrow: mapArray needs >= 1 offset")
+                        }
+                        const buf: CPtr = c.alloc(n * 8)
+                        c.writeInt64Slice(buf, offsets)
+                        const sortedFlag: int = keysSorted ? 1 : 0
+                        const h: any = this._array_map_new.call(
+                            [keys.handle().handle(), values.handle().handle(),
+                                buf.handle(), n, sortedFlag])
+                        buf.free()
+                        return this.__wrapArray(h, "mapArray")
+                    }
+
+                    /*
+                     Return the underlying keys child of a MapArray (zero-copy).
+                     */
+                    public mapKeys(a: Array): Array {
+                        const h: any = this._array_map_keys.call([a.handle().handle()])
+                        return this.__wrapArray(h, "mapKeys")
+                    }
+
+                    /*
+                     Return the underlying values child of a MapArray (zero-copy).
+                     */
+                    public mapValues(a: Array): Array {
+                        const h: any = this._array_map_values.call([a.handle().handle()])
+                        return this.__wrapArray(h, "mapValues")
+                    }
+
+                    /*
+                     Length (number of key/value pairs) of the i-th map element.
+                     */
+                    public mapValueLen(a: Array, i: int): int {
+                        return this._array_map_value_len.call([a.handle().handle(), i])
+                    }
+
+                    /*
+                     Build a sparse UnionArray from parallel `fieldNames` /
+                     `children` arrays and a per-row `typeIds` buffer. Every
+                     child must have exactly `typeIds.length` rows. Type IDs
+                     are auto-assigned 0..n in declaration order; `typeIds[i]`
+                     selects which child row i is read from. Dense unions
+                     (with separate value_offsets per row) are not yet exposed.
+                     */
+                    public unionSparse(fieldNames: []string, children: []Array,
+                        typeIds: []int): Array {
+                            if (fieldNames.length != children.length) {
+                                throw new Error(
+                                    "chuks_arrow: unionSparse fieldNames / children length mismatch")
+                            }
+                            if (fieldNames.length == 0) {
+                                throw new Error(
+                                    "chuks_arrow: unionSparse requires at least one field")
+                            }
+                            const sbh: any = this._union_builder_new.call([])
+                            const sbp: CPtr = new CPtr(sbh, false, -1)
+                            if (sbp.isNull()) {
+                                throw new Error("chuks_arrow: unionSparse builder alloc failed")
+                            }
+                            var i: int = 0
+                            while (i < fieldNames.length) {
+                                const rc: int = this._union_builder_add_field.call(
+                                    [sbp.handle(), fieldNames[i], children[i].handle().handle()])
+                                if (rc != 0) {
+                                    this._union_builder_free.call([sbp.handle()])
+                                    throw new Error("chuks_arrow: unionSparse add_field failed")
+                                }
+                                i++
+                            }
+                            const n: int = typeIds.length
+                            const buf: CPtr = c.alloc(n * 8)
+                            c.writeInt64Slice(buf, typeIds)
+                            // finish consumes the builder (Box::from_raw inside).
+                            const h: any = this._union_builder_finish_sparse.call(
+                                [sbp.handle(), buf.handle(), n])
+                            buf.free()
+                            return this.__wrapArray(h, "unionSparse")
+                        }
+
+                        /*
+                         Number of child fields in a UnionArray.
+                         */
+                        public unionNumFields(a: Array): int {
+                            return this._array_union_n_fields.call([a.handle().handle()])
+                        }
+
+                        /*
+                         Name of the i-th child field in a UnionArray.
+                         */
+                        public unionFieldName(a: Array, i: int): string {
+                            const sh: any = this._array_union_field_name.call(
+                                [a.handle().handle(), i])
+                            return this.__readAndFreeStr(sh)
+                        }
+
+                        /*
+                         Return the i-th child array of a UnionArray (zero-copy).
+                         */
+                        public unionField(a: Array, i: int): Array {
+                            const h: any = this._array_union_field.call(
+                                [a.handle().handle(), i])
+                            return this.__wrapArray(h, "unionField")
+                        }
+
+                        /*
+                         Return the type_id selector (i8) for row i — i.e. which
+                         child slot the row's logical value lives in.
+                         */
+                        public unionTypeIdAt(a: Array, i: int): int {
+                            return this._array_union_type_id_at.call(
+                                [a.handle().handle(), i])
+                        }
+
+                        private __wrapArray(h: any, what: string): Array {
+                            const ptr: CPtr = new CPtr(h, false, -1)
+                            if (ptr.isNull()) {
+                                throw new Error("chuks_arrow: " + what + " failed")
+                            }
+                            return new Array(ptr, this)
+                        }
+
+                        private __wrapBatch(h: any, what: string): RecordBatch {
+                            const ptr: CPtr = new CPtr(h, false, -1)
+                            if (ptr.isNull()) {
+                                throw new Error("chuks_arrow: " + what + " failed")
+                            }
+                            return new RecordBatch(ptr, this)
+                        }
+
+                        // ── Internal — called from handle wrappers ───────────────────
+
+                        public _fieldName(p: CPtr): string {
+                            return this.__readAndFreeStr(this._field_name.call([p.handle()]))
+                        }
+
+                        public _fieldTypeCode(p: CPtr): string {
+                            return this.__readAndFreeStr(this._field_type_code.call([p.handle()]))
+                        }
+
+                        public _fieldNullable(p: CPtr): bool {
+                            return this._field_nullable.call([p.handle()]) == 1
+                        }
+
+                        public _fieldMetadata(p: CPtr): string {
+                            return this.__readAndFreeStr(this._field_metadata_kv.call([p.handle()]))
+                        }
+
+                        public _freeField(p: CPtr): void {
+                            this._free_field.call([p.handle()])
+                        }
+
+                        public _schemaNFields(p: CPtr): int {
+                            return this._schema_n_fields.call([p.handle()])
+                        }
+
+                        public _schemaFieldName(p: CPtr, i: int): string {
+                            return this.__readAndFreeStr(this._schema_field_name.call([p.handle(), i]))
+                        }
+
+                        public _schemaFieldTypeCode(p: CPtr, i: int): string {
+                            return this.__readAndFreeStr(this._schema_field_type_code.call([p.handle(), i]))
+                        }
+
+                        public _schemaFieldNullable(p: CPtr, i: int): bool {
+                            return this._schema_field_nullable.call([p.handle(), i]) == 1
+                        }
+
+                        public _schemaMetadata(p: CPtr): string {
+                            return this.__readAndFreeStr(this._schema_metadata_kv.call([p.handle()]))
+                        }
+
+                        public _freeSchema(p: CPtr): void {
+                            this._free_schema.call([p.handle()])
+                        }
+
+                        public _builderLen(p: CPtr): int {
+                            return this._builder_len.call([p.handle()])
+                        }
+
+                        public _builderAppendInt(p: CPtr, v: int, code: string): void {
+                            const rc: int = this._builder_append_int.call([p.handle(), v])
+                            if (rc != 0) {
+                                throw new Error("chuks_arrow: appendInt failed (typeCode=" + code + ")")
+                            }
+                        }
+
+                        public _builderAppendFloat(p: CPtr, v: float, code: string): void {
+                            const rc: int = this._builder_append_float.call([p.handle(), v])
+                            if (rc != 0) {
+                                throw new Error("chuks_arrow: appendFloat failed (typeCode=" + code + ")")
+                            }
+                        }
+
+                        public _builderAppendString(p: CPtr, v: string, code: string): void {
+                            const rc: int = this._builder_append_string.call([p.handle(), v])
+                            if (rc != 0) {
+                                throw new Error("chuks_arrow: appendString failed (typeCode=" + code + ")")
+                            }
+                        }
+
+                        public _builderAppendNull(p: CPtr, code: string): void {
+                            const rc: int = this._builder_append_null.call([p.handle()])
+                            if (rc != 0) {
+                                throw new Error("chuks_arrow: appendNull failed (typeCode=" + code + ")")
+                            }
+                        }
+
+                        public _builderAppendInt64Slice(p: CPtr, buf: CPtr, n: int, code: string): void {
+                            const rc: int = this._builder_append_int64_slice.call([p.handle(), buf.handle(), n])
+                            if (rc != 0) {
+                                throw new Error("chuks_arrow: appendInts failed (typeCode=" + code + ")")
+                            }
+                        }
+
+                        public _builderAppendFloat64Slice(p: CPtr, buf: CPtr, n: int, code: string): void {
+                            const rc: int = this._builder_append_float64_slice.call([p.handle(), buf.handle(), n])
+                            if (rc != 0) {
+                                throw new Error("chuks_arrow: appendFloats failed (typeCode=" + code + ")")
+                            }
+                        }
+
+                        public _builderAppendFloat32Slice(p: CPtr, buf: CPtr, n: int): void {
+                            const rc: int = this._builder_append_float32_slice.call([p.handle(), buf.handle(), n])
+                            if (rc != 0) {
+                                throw new Error("chuks_arrow: appendFloat32 failed (rc=" + string(rc) + ")")
+                            }
+                        }
+
+                        // Raw pointer to a Float32 array's contiguous values buffer (zero-copy).
+                        // Unowned: valid while the source Array is alive.
+                        public _arrayValuesF32(p: CPtr): CPtr {
+                            const raw: any = this._array_values_f32.call([p.handle()])
+                            return new CPtr(raw, false, -1)
+                        }
+
+                        public _builderAppendUtf8Slice(p: CPtr, offsets: CPtr, count: int, bytes: CPtr, totalBytes: int, code: string): void {
+                            const rc: int = this._builder_append_utf8_slice.call([p.handle(), offsets.handle(), count, bytes.handle(), totalBytes])
+                            if (rc != 0) {
+                                throw new Error("chuks_arrow: appendStrings failed (typeCode=" + code + ")")
+                            }
+                        }
+
+                        public _builderFinish(p: CPtr, code: string): Array {
+                            const h: any = this._builder_finish.call([p.handle()])
+                            const aptr: CPtr = new CPtr(h, false, -1)
+                            if (aptr.isNull()) {
+                                throw new Error("chuks_arrow: builder.finish failed (typeCode=" + code + ")")
+                            }
+                            return new Array(aptr, this)
+                        }
+
+                        public _freeBuilder(p: CPtr): void {
+                            this._free_builder.call([p.handle()])
+                        }
+
+                        public _arrayLen(p: CPtr): int {
+                            return this._array_len.call([p.handle()])
+                        }
+
+                        public _arrayNullCount(p: CPtr): int {
+                            return this._array_null_count.call([p.handle()])
+                        }
+
+                        public _arrayTypeCode(p: CPtr): string {
+                            return this.__readAndFreeStr(this._array_type_code.call([p.handle()]))
+                        }
+
+                        public _arrayIsNull(p: CPtr, i: int): bool {
+                            return this._array_is_null.call([p.handle(), i]) == 1
+                        }
+
+                        public _arrayGetInt(p: CPtr, i: int): int {
+                            const out: CPtr = c.alloc(8)
+                            const rc: int = this._array_get_int.call([p.handle(), i, out.handle()])
+                            if (rc != 0) {
+                                out.free()
+                                throw new Error("chuks_arrow: getInt failed at i=" + string(i) + " (rc=" + string(rc) + ")")
+                            }
+                            const v: int = c.derefInt64(out)
+                            out.free()
+                            return v
+                        }
+
+                        public _arrayGetFloat(p: CPtr, i: int): float {
+                            const out: CPtr = c.alloc(8)
+                            const rc: int = this._array_get_float.call([p.handle(), i, out.handle()])
+                            if (rc != 0) {
+                                out.free()
+                                throw new Error("chuks_arrow: getFloat failed at i=" + string(i) + " (rc=" + string(rc) + ")")
+                            }
+                            const v: float = c.derefDouble(out)
+                            out.free()
+                            return v
+                        }
+
+                        public _arrayGetString(p: CPtr, i: int): string {
+                            const sptr: any = this._array_get_string.call([p.handle(), i])
+                            const wrap: CPtr = new CPtr(sptr, false, -1)
+                            if (wrap.isNull()) {
+                                throw new Error("chuks_arrow: getString failed at i=" + string(i))
+                            }
+                            const out: string = c.string(wrap)
+                            this._free_string.call([sptr])
+                            return out
+                        }
+
+                        public _arrayGetBytes(p: CPtr, i: int): []int {
+                            // Use a hex-string transport: the shim formats the bytes as
+                            // lowercase hex (2 chars per byte) and we parse back in Chuks.
+                            // This avoids fragile unaligned int reads from a raw byte
+                            // buffer in AOT.
+                            const sptr: any = this._array_get_bytes_hex.call([p.handle(), i])
+                            const wrap: CPtr = new CPtr(sptr, false, -1)
+                            if (wrap.isNull()) {
+                                throw new Error("chuks_arrow: getBytes failed at i=" + string(i))
+                            }
+                            const hex: string = c.string(wrap)
+                            this._free_string.call([sptr])
+                            const out: []int = []
+                            var k: int = 0
+                            while (k + 1 < hex.length) {
+                                const hi: int = this.__hexNibble(strings.charCodeAt(hex, k))
+                                const lo: int = this.__hexNibble(strings.charCodeAt(hex, k + 1))
+                                out.push(hi * 16 + lo)
+                                k = k + 2
+                            }
+                            return out
+                        }
+
+                        private __hexNibble(code: int): int {
+                            // '0'..'9' = 48..57; 'a'..'f' = 97..102.
+                            if (code >= 48 && code <= 57) { return code - 48 }
+                            if (code >= 97 && code <= 102) { return code - 87 }
+                            if (code >= 65 && code <= 70)  { return code - 55 }
+                            throw new Error("chuks_arrow: invalid hex nibble code=" + string(code))
+                        }
+
+                        public _arrayGetDecimal(p: CPtr, i: int): string {
+                            const sptr: any = this._array_get_decimal.call([p.handle(), i])
+                            const wrap: CPtr = new CPtr(sptr, false, -1)
+                            if (wrap.isNull()) {
+                                throw new Error("chuks_arrow: getDecimal failed at i=" + string(i))
+                            }
+                            const out: string = c.string(wrap)
+                            this._free_string.call([sptr])
+                            return out
+                        }
+
+                        public _freeArray(p: CPtr): void {
+                            this._free_array.call([p.handle()])
+                        }
+
+                        public _batchNumRows(p: CPtr): int {
+                            return this._batch_num_rows.call([p.handle()])
+                        }
+
+                        public _batchNumColumns(p: CPtr): int {
+                            return this._batch_num_columns.call([p.handle()])
+                        }
+
+                        public _batchSchema(p: CPtr): Schema {
+                            const h: any = this._batch_schema.call([p.handle()])
+                            const ptr: CPtr = new CPtr(h, false, -1)
+                            if (ptr.isNull()) {
+                                throw new Error("chuks_arrow: ar_batch_schema returned null")
+                            }
+                            return new Schema(ptr, this)
+                        }
+
+                        public _batchColumn(p: CPtr, i: int): Array {
+                            const h: any = this._batch_column.call([p.handle(), i])
+                            const ptr: CPtr = new CPtr(h, false, -1)
+                            if (ptr.isNull()) {
+                                throw new Error("chuks_arrow: ar_batch_column out of range (i=" + string(i) + ")")
+                            }
+                            return new Array(ptr, this)
+                        }
+
+                        public _freeBatch(p: CPtr): void {
+                            this._free_batch.call([p.handle()])
+                        }
+
+                        public _tableNumRows(p: CPtr): int {
+                            return this._table_num_rows.call([p.handle()])
+                        }
+
+                        public _tableNumColumns(p: CPtr): int {
+                            return this._table_num_columns.call([p.handle()])
+                        }
+
+                        public _tableNumBatches(p: CPtr): int {
+                            return this._table_num_batches.call([p.handle()])
+                        }
+
+                        public _tableSchema(p: CPtr): Schema {
+                            const h: any = this._table_schema.call([p.handle()])
+                            const ptr: CPtr = new CPtr(h, false, -1)
+                            if (ptr.isNull()) {
+                                throw new Error("chuks_arrow: ar_table_schema returned null")
+                            }
+                            return new Schema(ptr, this)
+                        }
+
+                        public _tableBatch(p: CPtr, i: int): RecordBatch {
+                            const h: any = this._table_batch.call([p.handle(), i])
+                            const ptr: CPtr = new CPtr(h, false, -1)
+                            if (ptr.isNull()) {
+                                throw new Error("chuks_arrow: ar_table_batch out of range (i=" + string(i) + ")")
+                            }
+                            return new RecordBatch(ptr, this)
+                        }
+
+                        public _freeTable(p: CPtr): void {
+                            this._free_table.call([p.handle()])
+                        }
+
+                        private __readAndFreeStr(sptr: any): string {
+                            const wrap: CPtr = new CPtr(sptr, false, -1)
+                            if (wrap.isNull()) {
+                                return ""
+                            }
+                            const out: string = c.string(wrap)
+                            this._free_string.call([sptr])
+                            return out
+                        }
+                    }

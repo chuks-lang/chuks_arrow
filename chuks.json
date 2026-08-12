@@ -1,0 +1,11 @@
+{
+  "name": "@chuks/arrow",
+  "version": "0.1.0",
+  "description": "Apache Arrow for Chuks, powered by the arrow-rs Rust crate. Build typed columnar arrays, batches and tables; run a full compute kernel surface (filter, take, cast, sort, compare, arithmetic, boolean, string, aggregates, group-by, hash-join); read and write Parquet, Arrow IPC / Feather (LZ4 + ZSTD); move data zero-copy over the Arrow C Data Interface and Arrow Flight RPC, all at native speed.",
+  "entry": "src/index.chuks",
+  "author": "Chuks Team",
+  "license": "MIT",
+  "keywords": ["arrow", "columnar", "ffi", "cdi", "analytics", "zero-copy"],
+  "repository": "https://github.com/chukspackages/chuks_arrow",
+  "dependencies": {}
+}
